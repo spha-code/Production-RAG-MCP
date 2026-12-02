@@ -18,6 +18,24 @@ services:
     networks:
       - app-net
 
+  mcp:
+    build: .
+    container_name: rag-mcp
+    command: ["uv", "run", "--python", "python3.12", "python", "mcp_server.py"]
+    environment:
+      # The MCP server calls the backend; it does not open Chroma itself.
+      RAG_API_URL: http://backend:8000
+      MCP_HOST: 0.0.0.0
+    ports:
+      # Localhost only: MCP endpoint at http://127.0.0.1:8001/mcp
+      - "127.0.0.1:8001:8001"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - app-net
+
   nginx:
     image: nginx:alpine
     container_name: rag-nginx

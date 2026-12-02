@@ -217,6 +217,28 @@ def _upload_ibuprofen(client):
     )
 
 
+def test_search_returns_hits_without_calling_the_llm(client, mock_llm):
+    _upload_ibuprofen(client)
+    data = client.post("/search", json={"query": "What is the ibuprofen dose?", "k": 1}).json()
+
+    assert len(data) == 1
+    assert data[0]["file"] == "ibuprofen.txt"
+    assert data[0]["doc_id"]
+    assert "Ibuprofen" in data[0]["chunk"]
+    mock_llm.assert_not_called()
+
+
+def test_search_excludes_seed_data(client):
+    data = client.post("/search", json={"query": "What is GDPR?", "k": 3}).json()
+    assert data == []
+
+
+def test_document_text_endpoint_returns_extracted_text(client):
+    doc_id = _upload_ibuprofen(client).json()["document_id"]
+    data = client.get(f"/upload/documents/{doc_id}/text").json()
+    assert "Ibuprofen" in data["text"]
+
+
 def test_weak_matches_are_not_sent_to_the_model(client, mock_llm):
     """An unrelated question must not be answered from the closest-but-wrong chunk."""
     _upload_ibuprofen(client)

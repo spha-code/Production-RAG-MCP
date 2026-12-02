@@ -83,8 +83,8 @@ def chunk_text(text: str, chunk_size: int = 1000, chunk_overlap: int = 200) -> L
 # ------------------------------------------------------------------
 # Core Processor
 # ------------------------------------------------------------------
-def process_document(file_path: str, filename: str, file_type: str,
-                     chunk_size: int = 1000, chunk_overlap: int = 200) -> Dict[str, Any]:
+def extract_text(file_path: str, file_type: str) -> str:
+    """Extract text from a supported file type."""
     extract_map = {
         'pdf':  extract_text_from_pdf,
         'docx': extract_text_from_docx,
@@ -92,11 +92,15 @@ def process_document(file_path: str, filename: str, file_type: str,
         'txt':  extract_text_from_txt,
         'md':   extract_text_from_txt
     }
-    
+
     if file_type not in extract_map:
         raise HTTPException(400, f"No extractor for {file_type}")
-        
-    text = extract_map[file_type](file_path)
+
+    return extract_map[file_type](file_path)
+
+def process_document(file_path: str, filename: str, file_type: str,
+                     chunk_size: int = 1000, chunk_overlap: int = 200) -> Dict[str, Any]:
+    text = extract_text(file_path, file_type)
     if not text:
         raise HTTPException(400, "No text extracted from file")
         
@@ -222,6 +226,34 @@ def get_document(document_id: str):
     if document_id not in documents_metadata:
         raise HTTPException(404, "Document not found")
     return documents_metadata[document_id]
+
+@router.get("/documents/{document_id}/text")
+def get_document_text(document_id: str):
+    doc_info = documents_metadata.get(document_id)
+    if not doc_info:
+        raise HTTPException(404, "Document not found")
+
+    original_path_value = doc_info.get("original_path")
+    if not original_path_value:
+        raise HTTPException(404, "Document file not found")
+
+    original_path = Path(original_path_value)
+    if not original_path.exists():
+        raise HTTPException(404, "Document file not found")
+
+    file_type = doc_info.get("file_type") or original_path.suffix[1:]
+    try:
+        text = extract_text(str(original_path), file_type)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, f"Text extraction failed: {exc}")
+
+    return {
+        "document_id": document_id,
+        "filename": doc_info.get("filename"),
+        "text": text,
+    }
 
 @router.delete("/documents/{document_id}")
 def delete_document(document_id: str, request: Request):
