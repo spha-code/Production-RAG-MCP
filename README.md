@@ -9,6 +9,7 @@ FastAPI backend, ChromaDB vector store, local Sentence-Transformers embeddings, 
 2. **Ask**: the question is embedded the same way and Chroma returns the closest chunks. Chunks with a cosine distance above 0.60 are dropped as unrelated. The reply says which mode answered it — `rag` when chunks were sent to the model, `general` when Gemini answered on its own, `library` for questions about the collection itself ("which documents do you have?"), answered from the document list — and lists the sources it used.
 3. **Answer**: the chunks and the question go to Gemini, which answers only from them (or answers normally if no chunk is relevant).
 4. **Cache**: answers are cached by meaning. A rephrased question (cosine distance ≤ 0.20) gets the saved answer without calling Gemini. Each entry records which documents it used, so the cache survives restarts and new uploads, and editing or deleting a document discards only the answers built from it.
+5. **MCP**: `mcp_server.py` exposes the same retrieval path to MCP clients over Streamable HTTP. It is a thin adapter over the backend's `/search` and document-text endpoints, so it never opens Chroma or loads a second embedding model.
 
 `chroma/` is generated and git-ignored, so the cache is never committed. On startup only documents whose content changed are re-indexed.
 
@@ -42,7 +43,15 @@ On Windows, set `PYTHONUTF8=1` first. The app prints emoji, which the default co
 $env:PYTHONUTF8 = "1"; uv run python -m backend.app
 ```
 
-**Full stack with the web UI** (backend + nginx), at http://localhost:
+**MCP server** (backend must be running), at http://127.0.0.1:8001/mcp:
+
+```bash
+uv run python mcp_server.py
+```
+
+Set `RAG_API_URL` if the backend is not at `http://127.0.0.1:8000`, and `MCP_HOST` / `MCP_PORT` to change where the MCP server listens.
+
+**Full stack with the web UI and MCP** (backend + nginx + MCP), at http://localhost and http://127.0.0.1:8001/mcp:
 
 ```bash
 docker compose up -d --build
@@ -56,9 +65,11 @@ The web UI (`web/`) calls the backend through nginx at `/api/...`, so opening `w
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/chat` | Ask a question: `{"query": "...", "k": 3}` → `{"answer": "...", "mode": "rag"\|"general"\|"library", "sources": [...], "cached": false}`. `sources` lists the chunks sent to the model (`doc_id`, `file`, `chunk`, `distance`). |
+| `POST` | `/search` | Retrieval only: `{"query": "...", "k": 5}` → `[{"doc_id", "file", "chunk", "distance"}]`. No LLM call; used by the MCP server. |
 | `POST` | `/upload/` | Upload a file (multipart: `file`, optional `metadata`, `chunk_size`, `chunk_overlap`) |
 | `GET` | `/upload/documents` | List uploaded documents |
 | `GET` | `/upload/documents/{id}` | One document's metadata |
+| `GET` | `/upload/documents/{id}/text` | Extracted text of a document (PDF/DOCX/TXT/MD/CSV) |
 | `DELETE` | `/upload/documents/{id}` | Delete a document and its chunks |
 | `GET` | `/upload/supported-types` | Supported file extensions |
 | `GET` | `/health` | Status and number of stored chunks |
@@ -67,10 +78,11 @@ The web UI (`web/`) calls the backend through nginx at `/api/...`, so opening `w
 
 ```
 backend/
-  app.py              FastAPI app: startup indexing, /chat, /health
+  app.py              FastAPI app: startup indexing, /chat, /search, /health
   gemini_llm.py       Gemini API calls and prompt building
   semantic_cache.py   Answer cache (separate Chroma collection)
-  routes/upload.py    Upload, chunking, document management
+  routes/upload.py    Upload, chunking, document management, text extraction
+mcp_server.py         MCP adapter: search tool + document resource
 documents/            Uploaded originals (source of truth)
 chroma/               Vector DB, generated, git-ignored
 web/                  Chat UI (HTML/JS/CSS)
@@ -89,4 +101,4 @@ Each test runs the real app in a temporary folder, so your `chroma/` and `docume
 
 ## Not implemented yet
 
-MCP endpoint and bulk folder upload.
+Bulk folder upload.

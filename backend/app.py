@@ -80,6 +80,16 @@ class ChatResponse(BaseModel):
     sources: list[Source] = []     # the chunks the model was given, in order
     cached: bool = False           # answer replayed from the semantic cache
 
+class SearchRequest(BaseModel):
+    query: str
+    k: int = 5
+
+class SearchHit(BaseModel):
+    doc_id: str
+    file: str = ""
+    chunk: str
+    distance: float | None = None
+
 # ---------- lifespan: cold-start code ----------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -349,6 +359,42 @@ async def chat(req: ChatRequest):
     except Exception as e:
         print(f"❌ CHAT ERROR: {e}")
         return ChatResponse(answer="💬 I encountered an error. Please check backend logs.")
+
+@app.post("/search", response_model=list[SearchHit])
+async def search(req: SearchRequest):
+    """Return the chunks a question would retrieve, without calling the LLM.
+
+    Used by the MCP server so both interfaces share the same collection,
+    seed filtering and distance cutoff.
+    """
+    if not req.query or not req.query.strip():
+        raise HTTPException(status_code=400, detail="Query must not be empty")
+
+    k = max(1, min(req.k, 20))
+    emb = app.state.encoder.encode([req.query.strip()]).tolist()
+    res = app.state.collection.query(
+        query_embeddings=emb,
+        n_results=k,
+        where={"doc_id": {"$ne": "seed"}},
+        include=["documents", "metadatas", "distances"],
+    )
+
+    chunks = res["documents"][0] if res.get("documents") else []
+    metas = res["metadatas"][0] if res.get("metadatas") else []
+    distances = res["distances"][0] if res.get("distances") else []
+
+    hits: list[SearchHit] = []
+    for chunk, meta, distance in zip(chunks, metas, distances):
+        if distance is None or distance > RETRIEVAL_MAX_DISTANCE:
+            continue
+        meta = meta or {}
+        hits.append(SearchHit(
+            doc_id=str(meta.get("doc_id", "")),
+            file=str(meta.get("file") or meta.get("filename") or ""),
+            chunk=chunk,
+            distance=round(float(distance), 4),
+        ))
+    return hits
 
 @app.get("/health")
 async def health_check():
