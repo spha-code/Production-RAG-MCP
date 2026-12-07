@@ -6,7 +6,7 @@ FastAPI backend, ChromaDB vector store, local Sentence-Transformers embeddings, 
 ## How it works
 
 1. **Upload**: a file (PDF, DOCX, TXT, MD, CSV) is saved to `documents/`, split into ~1,000-character chunks (200 overlap), and each chunk is embedded locally with `all-MiniLM-L6-v2` (384 numbers per chunk) into Chroma (`chroma/`).
-2. **Ask**: the question is embedded the same way and Chroma returns the closest chunks. Chunks with a cosine distance above 0.60 are dropped as unrelated. The reply says which mode answered it — `rag` when chunks were sent to the model, `general` when Gemini answered on its own, `library` for questions about the collection itself ("which documents do you have?"), answered from the document list — and lists the sources it used.
+2. **Ask**: retrieval has two stages. The question is embedded the same way and Chroma returns the 20 closest chunks. A cross-encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`, local, CPU) then reads the question together with each chunk, scores how well it answers it, and keeps the best `k` (default 3). Chunks scoring below −5 are dropped as unrelated (real questions score about +3 to +9, unrelated ones about −11). The reply says which mode answered it — `rag` when chunks were sent to the model, `general` when Gemini answered on its own, `library` for questions about the collection itself ("which documents do you have?"), answered from the document list — and lists the sources it used.
 3. **Answer**: the chunks and the question go to Gemini, which answers only from them (or answers normally if no chunk is relevant).
 4. **Cache**: answers are cached by meaning. A rephrased question (cosine distance ≤ 0.20) gets the saved answer without calling Gemini. Each entry records which documents it used, so the cache survives restarts and new uploads, and editing or deleting a document discards only the answers built from it.
 5. **MCP**: `mcp_server.py` exposes the same retrieval path to MCP clients over Streamable HTTP. It is a thin adapter over the backend's `/search` and document-text endpoints, so it never opens Chroma or loads a second embedding model.
@@ -71,8 +71,8 @@ docker cp rag-backend:/app/chroma ./docker-backup/
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/chat` | Ask a question: `{"query": "...", "k": 3, "use_cache": true}` (`use_cache: false` skips the semantic cache) → `{"answer": "...", "mode": "rag"\|"general"\|"library", "sources": [...], "cached": false}`. `sources` lists the chunks sent to the model (`doc_id`, `file`, `chunk`, `distance`). |
-| `POST` | `/search` | Retrieval only: `{"query": "...", "k": 5}` → `[{"doc_id", "file", "chunk", "distance"}]`. No LLM call; used by the MCP server. |
+| `POST` | `/chat` | Ask a question: `{"query": "...", "k": 3, "use_cache": true}` (`use_cache: false` skips the semantic cache) → `{"answer": "...", "mode": "rag"\|"general"\|"library", "sources": [...], "cached": false}`. `sources` lists the chunks sent to the model, best first (`doc_id`, `file`, `chunk`, `distance` from vector search, `score` from the reranker). |
+| `POST` | `/search` | Retrieval only: `{"query": "...", "k": 5}` → `[{"doc_id", "file", "chunk", "distance", "score"}]`, reranked, best first. No LLM call; used by the MCP server. |
 | `POST` | `/upload/` | Upload a file (multipart: `file`, optional `metadata`, `chunk_size`, `chunk_overlap`) |
 | `GET` | `/upload/documents` | List uploaded documents |
 | `GET` | `/upload/documents/{id}` | One document's metadata |
@@ -88,6 +88,7 @@ backend/
   app.py              FastAPI app: startup indexing, /chat, /search, /health
   gemini_llm.py       Gemini API calls and prompt building
   semantic_cache.py   Answer cache (separate Chroma collection)
+  reranker.py         Cross-encoder that re-orders retrieved chunks
   routes/upload.py    Upload, chunking, document management, text extraction
 mcp_server.py         MCP adapter: search tool + document resource
 documents/            Uploaded originals (source of truth)

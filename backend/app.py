@@ -13,17 +13,16 @@ from collections import defaultdict
 
 # Module-style imports for Docker compatibility
 from backend.gemini_llm import ask_llm, retrieval_mode, select_chunks
-from backend import semantic_cache
+from backend import reranker, semantic_cache
 from backend.routes.upload import process_document_sync, documents_metadata
 
 thread_store = defaultdict(list)   # thread_id -> list[dict]
 
-# Chunks further than this (cosine distance) are not sent to the model.
-# Measured on the 2026 dyslipidemia guideline: real questions about it scored
-# 0.30-0.37, unrelated ones ("capital of Japan", "hi", "do you have any
-# documents?") 0.75+. Vector search always returns *something*; without this
-# cutoff Gemini would be handed irrelevant excerpts and answer from them.
-RETRIEVAL_MAX_DISTANCE = 0.60
+# Retrieval is two-stage: Chroma returns this many closest chunks, then the
+# cross-encoder (backend/reranker.py) re-orders them and keeps the best k that
+# score at least RERANK_MIN_SCORE. Vector search always returns *something*;
+# the score cutoff is what keeps unrelated excerpts away from Gemini.
+RETRIEVAL_CANDIDATES = 20
 
 # Questions about the collection itself ("which documents do you have?") are
 # answered from the document list, not from RAG: the chunks can't know which
@@ -73,7 +72,8 @@ class Source(BaseModel):
     doc_id: str
     file: str = ""
     chunk: str
-    distance: float | None = None
+    distance: float | None = None  # vector-search distance (lower = closer)
+    score: float | None = None     # cross-encoder relevance (higher = better)
 
 class ChatResponse(BaseModel):
     answer: str
@@ -90,6 +90,34 @@ class SearchHit(BaseModel):
     file: str = ""
     chunk: str
     distance: float | None = None
+    score: float | None = None
+
+# ---------- retrieval ----------
+def retrieve(query: str, k: int, emb: list[list[float]] | None = None) -> list[dict]:
+    """Two-stage retrieval shared by /chat and /search.
+
+    1. Chroma returns the RETRIEVAL_CANDIDATES closest chunks (seed rows excluded).
+    2. The cross-encoder re-orders them; the best k scoring at least
+       RERANK_MIN_SCORE are returned, best first.
+
+    Each hit: {"chunk", "meta", "distance", "score"}.
+    """
+    if emb is None:
+        emb = app.state.encoder.encode([query]).tolist()
+    res = app.state.collection.query(
+        query_embeddings=emb,
+        n_results=RETRIEVAL_CANDIDATES,
+        where={"doc_id": {"$ne": "seed"}},
+        include=["documents", "metadatas", "distances"],
+    )
+    chunks = res["documents"][0] if res.get("documents") else []
+    metas = res["metadatas"][0] if res.get("metadatas") else []
+    distances = res["distances"][0] if res.get("distances") else []
+
+    return [
+        {"chunk": chunks[i], "meta": metas[i] or {}, "distance": distances[i], "score": score}
+        for i, score in reranker.rerank(app.state.reranker, query, chunks, top_k=k)
+    ]
 
 # ---------- lifespan: cold-start code ----------
 @asynccontextmanager
@@ -101,6 +129,8 @@ async def lifespan(app: FastAPI):
     # 1. Load SentenceTransformer
     app.state.encoder = SentenceTransformer("all-MiniLM-L6-v2")
     print("✅ SentenceTransformer loaded")
+    app.state.reranker = reranker.load()
+    print("✅ Cross-encoder reranker loaded")
     
     # 2. Initialize ChromaDB
     # Absolute path: Chroma caches clients per path string, so a relative
@@ -291,24 +321,10 @@ async def chat(req: ChatRequest):
                 cached=True,
             )
 
-        res = app.state.collection.query(
-            query_embeddings=emb,
-            n_results=min(req.k, 5),
-            where={"doc_id": {"$ne": "seed"}},
-            include=["documents", "metadatas", "distances"],
-        )
-        chunks = res["documents"][0] if res.get("documents") else []
-        metas = res["metadatas"][0] if res.get("metadatas") else []
-        distances = res["distances"][0] if res.get("distances") else []
-
-        # Drop weak matches before anything else looks at them.
-        kept = [
-            (c, m, d) for c, m, d in zip(chunks, metas, distances)
-            if d is not None and d <= RETRIEVAL_MAX_DISTANCE
-        ]
-        chunks = [c for c, _, _ in kept]
-        metas = [m for _, m, _ in kept]
-        distances = [d for _, _, d in kept]
+        # Vector search + cross-encoder rerank; weak matches are already dropped.
+        hits = retrieve(req.query, min(req.k, 5), emb=emb)
+        chunks = [h["chunk"] for h in hits]
+        metas = [h["meta"] for h in hits]
 
         # Did document chunks actually reach the model? "general" means Gemini
         # answered from its own knowledge, so no embedding influenced the answer.
@@ -316,15 +332,15 @@ async def chat(req: ChatRequest):
         sent = set(select_chunks(chunks)) if mode == "rag" else set()
 
         sources: list[Source] = []
-        for chunk, meta, distance in zip(chunks, metas, distances):
-            if chunk.strip() not in sent:
+        for h in hits:
+            if h["chunk"].strip() not in sent:
                 continue
-            meta = meta or {}
             sources.append(Source(
-                doc_id=str(meta.get("doc_id", "")),
-                file=str(meta.get("file", "")),
-                chunk=chunk[:300],
-                distance=round(float(distance), 4) if distance is not None else None,
+                doc_id=str(h["meta"].get("doc_id", "")),
+                file=str(h["meta"].get("file", "")),
+                chunk=h["chunk"][:300],
+                distance=round(float(h["distance"]), 4) if h["distance"] is not None else None,
+                score=round(h["score"], 3),
             ))
 
         # Which documents does this answer rest on? Stored with the cache entry
@@ -334,7 +350,7 @@ async def chat(req: ChatRequest):
         # Level 1: server-side trace of what retrieval offered the model.
         if sources:
             detail = ", ".join(
-                f"{s.file or s.doc_id} (distance {s.distance})" for s in sources
+                f"{s.file or s.doc_id} (score {s.score}, distance {s.distance})" for s in sources
             )
             print(f"🔎 Retrieval: mode=rag, {len(sources)} chunk(s) sent: {detail}")
         else:
@@ -367,36 +383,22 @@ async def search(req: SearchRequest):
     """Return the chunks a question would retrieve, without calling the LLM.
 
     Used by the MCP server so both interfaces share the same collection,
-    seed filtering and distance cutoff.
+    seed filtering and reranking.
     """
     if not req.query or not req.query.strip():
         raise HTTPException(status_code=400, detail="Query must not be empty")
 
-    k = max(1, min(req.k, 20))
-    emb = app.state.encoder.encode([req.query.strip()]).tolist()
-    res = app.state.collection.query(
-        query_embeddings=emb,
-        n_results=k,
-        where={"doc_id": {"$ne": "seed"}},
-        include=["documents", "metadatas", "distances"],
-    )
-
-    chunks = res["documents"][0] if res.get("documents") else []
-    metas = res["metadatas"][0] if res.get("metadatas") else []
-    distances = res["distances"][0] if res.get("distances") else []
-
-    hits: list[SearchHit] = []
-    for chunk, meta, distance in zip(chunks, metas, distances):
-        if distance is None or distance > RETRIEVAL_MAX_DISTANCE:
-            continue
-        meta = meta or {}
-        hits.append(SearchHit(
-            doc_id=str(meta.get("doc_id", "")),
-            file=str(meta.get("file") or meta.get("filename") or ""),
-            chunk=chunk,
-            distance=round(float(distance), 4),
-        ))
-    return hits
+    k = max(1, min(req.k, RETRIEVAL_CANDIDATES))
+    return [
+        SearchHit(
+            doc_id=str(h["meta"].get("doc_id", "")),
+            file=str(h["meta"].get("file") or h["meta"].get("filename") or ""),
+            chunk=h["chunk"],
+            distance=round(float(h["distance"]), 4) if h["distance"] is not None else None,
+            score=round(h["score"], 3),
+        )
+        for h in retrieve(req.query.strip(), k)
+    ]
 
 @app.get("/health")
 async def health_check():
