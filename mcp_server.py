@@ -1,7 +1,7 @@
 """MCP server exposing production-rag search tools over Streamable HTTP.
 
 This is a thin adapter over the FastAPI backend. Retrieval (embeddings,
-Chroma collection, seed filtering and the distance cutoff) stays in the
+Chroma collection, seed filtering and cross-encoder reranking) stays in the
 backend so the web API and MCP clients always see the same results.
 """
 
@@ -50,12 +50,12 @@ def search_documents(query: str, top_k: int = 5) -> str:
 
     lines = []
     for hit in hits:
-        distance = hit.get("distance")
-        distance_text = f"{distance:.3f}" if isinstance(distance, (int, float)) else "n/a"
+        score = hit.get("score")
+        score_text = f"{score:.2f}" if isinstance(score, (int, float)) else "n/a"
         filename = hit.get("file") or "unknown"
         doc_id = hit.get("doc_id", "")
         chunk = (hit.get("chunk") or "")[:300]
-        lines.append(f"[distance={distance_text}] {filename} (doc_id={doc_id}): {chunk}")
+        lines.append(f"[relevance={score_text}] {filename} (doc_id={doc_id}): {chunk}")
 
     return "\n\n".join(lines)
 

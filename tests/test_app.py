@@ -3,6 +3,7 @@ import io
 
 from fastapi.testclient import TestClient
 
+from backend import reranker
 from backend.app import app, thread_store
 from backend.routes.upload import documents_metadata
 
@@ -302,3 +303,51 @@ def test_model_is_told_which_file_each_excerpt_came_from(client, mock_llm):
     _upload_ibuprofen(client)
     client.post("/chat", json={"query": "What is the ibuprofen dose?", "k": 1})
     assert mock_llm.call_args.kwargs["files"] == ["ibuprofen.txt"]
+
+
+def _upload_text(client, name: str, text: str):
+    return client.post(
+        "/upload/",
+        files={"file": (name, io.BytesIO(text.encode()), "text/plain")},
+        data={"chunk_size": 500, "chunk_overlap": 50},
+    )
+
+
+def test_reranker_puts_the_answering_chunk_first(client, mock_llm):
+    """Vector search may rank a chunk that only shares words higher; the
+    cross-encoder reads question and chunk together and picks the real answer."""
+    _upload_text(client, "dosing.txt", "Ibuprofen is a medicine. Many people take ibuprofen for pain and fever.")
+    _upload_text(client, "label.txt", "Adults should take 200 to 400 mg every 4 to 6 hours, at most 1200 mg a day.")
+    data = client.post("/search", json={"query": "How many mg of ibuprofen can an adult take per day?", "k": 2}).json()
+
+    assert data[0]["file"] == "label.txt"
+    assert data[0]["score"] > 0
+
+
+def test_search_results_are_ordered_by_score(client):
+    _upload_ibuprofen(client)
+    _upload_text(client, "paracetamol.txt", "Paracetamol adult dose is 500 mg to 1 g every 4 to 6 hours.")
+    data = client.post("/search", json={"query": "What is the ibuprofen dose?", "k": 5}).json()
+
+    scores = [hit["score"] for hit in data]
+    assert scores == sorted(scores, reverse=True)
+    assert all(s >= reranker.RERANK_MIN_SCORE for s in scores)
+
+
+def test_chat_sources_include_the_rerank_score(client, mock_llm):
+    _upload_ibuprofen(client)
+    data = client.post("/chat", json={"query": "What is the ibuprofen dose?", "k": 1}).json()
+    assert isinstance(data["sources"][0]["score"], float)
+
+
+def test_rerank_keeps_best_k_above_cutoff():
+    class FakeModel:
+        def predict(self, pairs):
+            return [-2.0, 5.0, 1.0, 3.0]
+
+    picked = reranker.rerank(FakeModel(), "q", ["a", "b", "c", "d"], top_k=3, min_score=0.0)
+    assert picked == [(1, 5.0), (3, 3.0), (2, 1.0)]
+
+    picked = reranker.rerank(FakeModel(), "q", ["a", "b", "c", "d"], top_k=3, min_score=2.0)
+    assert [i for i, _ in picked] == [1, 3]
+    assert reranker.rerank(FakeModel(), "q", [], top_k=3) == []
