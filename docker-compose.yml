@@ -7,6 +7,11 @@ services:
     ports:
       # Localhost only: API docs at http://127.0.0.1:8000/docs
       - "127.0.0.1:8000:8000"
+    volumes:
+      # Uploads and the vector index live outside the container, so they
+      # survive rebuilds. Only `docker compose down -v` deletes them.
+      - rag-documents:/app/documents
+      - rag-chroma:/app/chroma
     healthcheck:
       # We use the lighter /test endpoint
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/test')"]
@@ -50,6 +55,10 @@ services:
     restart: unless-stopped
     networks:
       - app-net
+
+volumes:
+  rag-documents:
+  rag-chroma:
 
 networks:
   app-net:

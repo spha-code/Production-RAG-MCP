@@ -74,3 +74,6 @@ tmp/
 # Chroma vector DB: generated from documents/ on startup
 chroma/
 backend/chroma/
+
+# Local copies of Docker data (docker cp backups)
+docker-backup/

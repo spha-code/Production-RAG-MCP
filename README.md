@@ -60,6 +60,13 @@ docker compose up -d --build
 API docs are also published at http://127.0.0.1:8000/docs (localhost only).
 The web UI (`web/`) calls the backend through nginx at `/api/...`, so opening `web/index.html` directly won't work.
 
+Uploaded documents and the vector index are stored in the Docker volumes `rag-documents` and `rag-chroma`, separate from your local `documents/` and `chroma/`. They survive rebuilds and `docker compose down`; only `docker compose down -v` deletes them. To back them up:
+
+```bash
+docker cp rag-backend:/app/documents ./docker-backup/
+docker cp rag-backend:/app/chroma ./docker-backup/
+```
+
 ## API
 
 | Method | Path | Description |
