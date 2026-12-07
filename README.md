@@ -64,7 +64,7 @@ The web UI (`web/`) calls the backend through nginx at `/api/...`, so opening `w
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/chat` | Ask a question: `{"query": "...", "k": 3}` → `{"answer": "...", "mode": "rag"\|"general"\|"library", "sources": [...], "cached": false}`. `sources` lists the chunks sent to the model (`doc_id`, `file`, `chunk`, `distance`). |
+| `POST` | `/chat` | Ask a question: `{"query": "...", "k": 3, "use_cache": true}` (`use_cache: false` skips the semantic cache) → `{"answer": "...", "mode": "rag"\|"general"\|"library", "sources": [...], "cached": false}`. `sources` lists the chunks sent to the model (`doc_id`, `file`, `chunk`, `distance`). |
 | `POST` | `/search` | Retrieval only: `{"query": "...", "k": 5}` → `[{"doc_id", "file", "chunk", "distance"}]`. No LLM call; used by the MCP server. |
 | `POST` | `/upload/` | Upload a file (multipart: `file`, optional `metadata`, `chunk_size`, `chunk_overlap`) |
 | `GET` | `/upload/documents` | List uploaded documents |
@@ -88,6 +88,7 @@ chroma/               Vector DB, generated, git-ignored
 web/                  Chat UI (HTML/JS/CSS)
 deploy/               nginx configs (local and Docker)
 tests/                pytest tests (run in a temp folder)
+eval/                 RAGAS answer-quality evaluation (test set, script, results)
 test_docs/            Sample files to upload
 ```
 
@@ -98,6 +99,33 @@ uv run pytest
 ```
 
 Each test runs the real app in a temporary folder, so your `chroma/` and `documents/` are never touched. Gemini is mocked, so no API key or network is needed.
+
+## Evaluating answers (RAGAS)
+
+The tests check that the code works; the evaluation checks how *good* the answers are. [RAGAS](https://docs.ragas.io) scores each answer from 0 to 1, using an LLM as the judge:
+
+| Metric | Question it answers |
+|---|---|
+| `faithfulness` | Does the answer stick to the retrieved chunks, or does it make things up? |
+| `answer_relevancy` | Does the answer address the question? |
+| `context_precision` | Were the retrieved chunks relevant, with the useful ones first? |
+| `context_recall` | Did retrieval find everything the reference answer needs? |
+
+`eval/testset.json` holds questions about the uploaded 2026 cholesterol guideline, each with a reference answer, plus off-topic questions (no reference) that should be answered in `general` mode.
+
+The judge is a local model behind any OpenAI-compatible server, by default Qwen4 on llama.cpp:
+
+1. Start the backend with the guideline uploaded (`docker compose up -d`).
+2. Start the judge: `llama-server ... --jinja --port 8081`.
+3. Run:
+
+```bash
+uv run python -m eval.run_eval                  # all questions
+uv run python -m eval.run_eval --limit 2        # quick check
+uv run python -m eval.run_eval --label rerank   # name the run
+```
+
+Answers come from the real app (Gemini, cache bypassed with `use_cache: false`). Results print as a table and are saved to `eval/results/<date>_<label>.json`, so a change such as reranking can be compared with the baseline. Scores come from an LLM judge: compare runs with each other rather than reading them as absolute truth.
 
 ## Not implemented yet
 

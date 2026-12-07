@@ -55,6 +55,17 @@ def test_chat_cache_misses_for_different_question(client, mock_llm):
     assert mock_llm.call_count == 2
 
 
+def test_chat_use_cache_false_skips_the_cache(client, mock_llm):
+    q = {"query": "What is the capital of France?", "use_cache": False}
+    client.post("/chat", json=q)
+    second = client.post("/chat", json=q)
+    assert second.json()["cached"] is False
+    assert mock_llm.call_count == 2
+    # Nothing was saved either, so a normal request still calls the model.
+    client.post("/chat", json={"query": "What is the capital of France?"})
+    assert mock_llm.call_count == 3
+
+
 def test_chat_errors_are_not_cached(client, mock_llm):
     mock_llm.return_value = "❌ API error 503: busy"
     client.post("/chat", json={"query": "What is the capital of France?"})
