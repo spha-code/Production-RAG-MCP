@@ -9,6 +9,7 @@
 # Whitelist the directory structures
 !backend/
 !web/
+!mcp_server.py
 
 # (Optional) Re-ignore common junk inside those folders
 backend/**/__pycache__
