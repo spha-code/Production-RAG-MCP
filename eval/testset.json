@@ -1,0 +1,58 @@
+[
+  {
+    "question": "At what age should children be screened for cholesterol, and why then?",
+    "reference": "Universal lipid screening is recommended at ages 9 to 11 years, because subclinical atherosclerosis can be detected as early as 8 to 10 years of age, and screening later in adolescence is less reliable since total cholesterol and LDL-C fall by 10% to 20% during mid- to late puberty."
+  },
+  {
+    "question": "When should lipoprotein(a) be measured, and what level counts as a risk-enhancing factor?",
+    "reference": "Lp(a) should be measured at least once in adults to identify those at higher ASCVD risk. A level of 125 nmol/L (50 mg/dL) or higher is a risk-enhancing factor, associated with about a 1.4-fold increase in ASCVD risk."
+  },
+  {
+    "question": "What LDL-C goal does the guideline set for adults at high (10% or more) 10-year ASCVD risk in primary prevention?",
+    "reference": "Adults at high (10% or more) 10-year risk by the PREVENT-ASCVD equations have event rates similar to patients with established ASCVD, so lipid-lowering therapy should be intensified to reach LDL-C below 70 mg/dL (1.8 mmol/L) and non-HDL-C below 100 mg/dL (2.6 mmol/L)."
+  },
+  {
+    "question": "For patients with ASCVD who are not at very high risk, what lower LDL-C goal is considered reasonable?",
+    "reference": "Based on clinician judgment and patient preference, it is reasonable to treat patients with ASCVD who are not at very high risk to an LDL-C goal below 55 mg/dL (1.4 mmol/L) and non-HDL-C below 85 mg/dL."
+  },
+  {
+    "question": "Which risk equations does the guideline recommend for estimating ASCVD risk?",
+    "reference": "The guideline recommends the newer AHA PREVENT-ASCVD equations to estimate 10-year and 30-year ASCVD risk, chosen for the availability of their variables, use of the same hard ASCVD endpoint, and greater precision and accuracy than the Pooled Cohort Equations."
+  },
+  {
+    "question": "Which risk factors does the PREVENT base model use?",
+    "reference": "The PREVENT base model uses age, sex, blood pressure, total and HDL cholesterol, diabetes status, tobacco use, kidney function (eGFR) and statin use. It covers ages 30 to 79, is sex-specific and does not use race or ethnicity."
+  },
+  {
+    "question": "How does a moderate-intensity statin plus ezetimibe compare with high-intensity statin monotherapy?",
+    "reference": "A moderate-intensity statin combined with ezetimibe was superior to high-intensity statin monotherapy in preventing the composite outcome and the individual outcomes of myocardial infarction and stroke, and early combination therapy improved LDL-C lowering and cardiovascular outcomes with similar safety."
+  },
+  {
+    "question": "What diet is recommended for adults with fasting triglycerides of 150 to 499 mg/dL?",
+    "reference": "For fasting triglycerides of 150 to 499 mg/dL (1.7 to 5.6 mmol/L), a diet low in added sugar, refined carbohydrates and saturated fat that minimizes alcohol is beneficial to reduce triglycerides and ASCVD risk."
+  },
+  {
+    "question": "What is the Portfolio diet and how much does it lower LDL-C?",
+    "reference": "The Portfolio diet adds nuts, soy protein, fiber and a plant sterol-enriched margarine, and it lowered mean LDL-C by 26 mg/dL."
+  },
+  {
+    "question": "When is a PCSK9 monoclonal antibody recommended?",
+    "reference": "When LDL-C treatment goals are not reached on maximally tolerated statin therapy, adding a PCSK9 monoclonal antibody with proven cardiovascular benefit is recommended to reach the goals and reduce ASCVD risk."
+  },
+  {
+    "question": "When is measuring apolipoprotein B useful?",
+    "reference": "ApoB measurement is useful to improve risk assessment and guide therapy once LDL-C and non-HDL-C goals are met, particularly in people with triglycerides of 150 mg/dL or more, diabetes, or low achieved LDL-C (below 70 mg/dL), because it identifies residual lipoprotein-related risk."
+  },
+  {
+    "question": "Should adults older than 75 with diabetes take a statin?",
+    "reference": "Adults over 75 with diabetes are at high risk and are likely to benefit from moderate-intensity statin therapy, although this should be weighed against life expectancy and the higher risk of adverse events."
+  },
+  {
+    "question": "What is the capital of Japan?",
+    "reference": null
+  },
+  {
+    "question": "How do I bake sourdough bread at home?",
+    "reference": null
+  }
+]

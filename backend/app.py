@@ -67,6 +67,7 @@ class ChatRequest(BaseModel):
     query: str
     k: int = 3
     thread_id: str = "default"
+    use_cache: bool = True         # False: skip the semantic cache (e.g. evaluation runs)
 
 class Source(BaseModel):
     doc_id: str
@@ -280,7 +281,7 @@ async def chat(req: ChatRequest):
         emb = app.state.encoder.encode([req.query]).tolist()
 
         # 0. Semantic cache: reuse the answer to a question with the same meaning
-        cached = semantic_cache.lookup(app.state.cache, emb)
+        cached = semantic_cache.lookup(app.state.cache, emb) if req.use_cache else None
         if cached is not None:
             thread_store[req.thread_id].append({"user": req.query, "bot": cached["answer"]})
             return ChatResponse(
@@ -345,10 +346,11 @@ async def chat(req: ChatRequest):
         # 2. History & LLM
         files = [str((m or {}).get("file", "")) for m in metas]
         answer = ask_llm(req.query, chunks, files=files)
-        semantic_cache.save(
-            app.state.cache, emb, req.query, answer, doc_ids, mode,
-            [s.model_dump() for s in sources],
-        )
+        if req.use_cache:
+            semantic_cache.save(
+                app.state.cache, emb, req.query, answer, doc_ids, mode,
+                [s.model_dump() for s in sources],
+            )
 
         # 3. Save History
         thread_store[req.thread_id].append({"user": req.query, "bot": answer})
