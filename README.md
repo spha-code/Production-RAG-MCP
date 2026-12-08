@@ -13,6 +13,15 @@ FastAPI backend, ChromaDB vector store, local Sentence-Transformers embeddings, 
 
 `chroma/` is generated and git-ignored, so the cache is never committed. On startup only documents whose content changed are re-indexed.
 
+## Agents, sessions and tracing
+
+- **Specialist agents** (`agents.json`, `backend/agents.py`): each agent owns the documents whose filename matches its patterns (or that an admin assigned to it) and has its own instructions to the LLM. Shipped agents: **Cholesterol & Statins**, **Blood Pressure & Lifestyle**, **AI Research**, plus **General**, which searches everything. A router picks the agent for each question without an extra LLM call: it retrieves over all documents, lets the top hits vote for the agent that owns them, and uses the similarity between the question and each agent's description to break ties. You can also pick an agent in the chat UI (`"agent"` in `/chat`).
+- **Sessions and memory**: every conversation is a session stored in SQLite (`data/rag.db`; the Docker volume is `rag-data`). The last 6 turns are sent to the LLM, and follow-ups ("and for children?") are rewritten into standalone questions before retrieval (`rewritten_query` in the reply).
+- **Citations**: excerpts are numbered for the model, which cites them as [1], [2]. Each source in the reply has its number, file, pages and section.
+- **Tracing (LangSmith-style)**: every `/chat` call is saved as a trace of nested, timed steps: history, rewrite, embedding, routing, vector search, BM25, RRF, rerank (with scores), prompt (the exact system prompt), LLM (provider and model), and cache. Errors are recorded with their message.
+- **Admin page** at `/admin.html` lists sessions, traces (filterable to errors), the step waterfall of each answer with each step's input and output, 👍/👎 feedback, and documents with their agents. You can export or delete sessions there and reassign documents. It needs `ADMIN_API_KEY` set on the backend (in `.env`) and the same key typed into the page; without the key the admin API is off.
+- **Second LLM**: `LLM_PROVIDER=local` answers with any OpenAI-compatible server, by default Qwen4 on llama-server at `LOCAL_LLM_URL` (Docker reaches the host via `host.docker.internal:8081`).
+
 ## Setup
 
 Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
@@ -25,6 +34,7 @@ Create `.env` in the project root (it's git-ignored):
 
 ```
 GEMINI_API_KEY=your_key_here
+ADMIN_API_KEY=pick-a-long-random-string   # enables /admin.html
 ```
 
 Get a free key at [aistudio.google.com](https://aistudio.google.com) → **Get API key**. The embedding model downloads automatically (~90 MB) on first start and needs no key.
@@ -41,6 +51,12 @@ On Windows, set `PYTHONUTF8=1` first. The app prints emoji, which the default co
 
 ```powershell
 $env:PYTHONUTF8 = "1"; uv run python -m backend.app
+```
+
+**Web UI without Docker** (chat at http://127.0.0.1:8010, admin at http://127.0.0.1:8010/admin.html):
+
+```bash
+uv run uvicorn scripts.dev_server:app --port 8010
 ```
 
 **MCP server** (backend must be running), at http://127.0.0.1:8001/mcp:
@@ -71,7 +87,7 @@ docker cp rag-backend:/app/chroma ./docker-backup/
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/chat` | Ask a question: `{"query": "...", "k": 3, "use_cache": true}` (`use_cache: false` skips the semantic cache) → `{"answer": "...", "mode": "rag"\|"general"\|"library", "sources": [...], "cached": false}`. `sources` lists the chunks sent to the model, best first (`doc_id`, `file`, `chunk`, `section`, `page_start`/`page_end` for PDFs, `distance` from vector search, `score` from the reranker). |
+| `POST` | `/chat` | Ask a question: `{"query": "...", "k": 3, "session_id": null, "agent": null, "use_cache": true}` (`use_cache: false` skips the semantic cache) → `{"answer": "...", "mode": "rag"\|"general"\|"library", "sources": [...], "cached": false}`. `sources` lists the chunks sent to the model, best first (`doc_id`, `file`, `chunk`, `section`, `page_start`/`page_end` for PDFs, `distance` from vector search, `score` from the reranker). |
 | `POST` | `/search` | Retrieval only: `{"query": "...", "k": 5}` → `[{"doc_id", "file", "chunk", "section", "page_start", "page_end", "distance", "score"}]`, reranked, best first. No LLM call; used by the MCP server. |
 | `POST` | `/upload/` | Upload a file (multipart: `file`, optional `metadata`, `chunk_size`, `chunk_overlap`). Returns `409` if a document with the same extracted text already exists, whatever its filename. |
 | `GET` | `/upload/documents` | List uploaded documents |
@@ -79,7 +95,13 @@ docker cp rag-backend:/app/chroma ./docker-backup/
 | `GET` | `/upload/documents/{id}/text` | Extracted text of a document (PDF/DOCX/TXT/MD/CSV) |
 | `DELETE` | `/upload/documents/{id}` | Delete a document and its chunks |
 | `GET` | `/upload/supported-types` | Supported file extensions |
-| `GET` | `/health` | Status and number of stored chunks |
+| `GET` | `/health` | Status, number of stored chunks, rerank/hybrid switches, LLM provider |
+| `GET` | `/agents` | Specialist agents and how many documents each searches |
+| `GET` | `/sessions/{id}` | A conversation's messages |
+| `POST` | `/feedback` | `{"trace_id", "rating": 1\|-1, "comment"}` |
+| `GET` | `/admin/stats`, `/admin/sessions`, `/admin/sessions/{id}`, `/admin/sessions/{id}/export`, `/admin/traces`, `/admin/traces/{id}`, `/admin/documents` | Admin, header `X-Admin-Key` |
+| `DELETE` | `/admin/sessions/{id}` | Delete a session with its traces |
+| `PUT` | `/admin/documents/{id}/agent` | Assign a document to an agent (`{"agent": null}` = filename rules) |
 
 ## Project structure
 
@@ -92,13 +114,18 @@ backend/
   hybrid.py           BM25 keyword search + Reciprocal Rank Fusion
   chunking.py         Section-aware chunks with title prefix and page numbers
   routes/upload.py    Upload, chunking, document management, text extraction
+  routes/admin.py     Admin API: sessions, traces, documents & agents
+  agents.py           Specialist agents and the router
+  store.py            SQLite: sessions, messages, traces, spans, feedback
+  tracing.py          Trace/span recorder
 mcp_server.py         MCP adapter: search tool + document resource
 documents/            Uploaded originals (source of truth)
 chroma/               Vector DB, generated, git-ignored
-web/                  Chat UI (HTML/JS/CSS)
+web/                  Chat UI and admin page (HTML/JS/CSS)
 deploy/               nginx configs (local and Docker)
 tests/                pytest tests (run in a temp folder)
-scripts/              bulk_upload.py: upload a whole folder
+scripts/              bulk_upload.py (upload a folder), dev_server.py (UI + API without Docker)
+agents.json           Agent definitions
 eval/                 RAGAS answer-quality evaluation (test set, script, results)
 test_docs/            Sample files to upload
 ```

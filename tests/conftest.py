@@ -3,7 +3,7 @@ import pytest
 from fastapi.testclient import TestClient
 from unittest.mock import patch
 
-from backend.app import app, thread_store
+from backend.app import app
 from backend.routes.upload import documents_metadata
 
 
@@ -18,7 +18,6 @@ def client(tmp_path, monkeypatch):
     """
     monkeypatch.chdir(tmp_path)
     documents_metadata.clear()
-    thread_store.clear()
 
     with TestClient(app) as c:
         yield c
@@ -29,6 +28,7 @@ def client(tmp_path, monkeypatch):
 @pytest.fixture
 def mock_llm():
     """Replace the Gemini call so tests never hit the network or use quota."""
-    with patch("backend.app.ask_llm") as mocked_ask:
+    # Follow-up rewriting also calls the LLM: keep the question as it is.
+    with patch("backend.app.ask_llm") as mocked_ask,          patch("backend.app.rewrite_query", side_effect=lambda history, q: q):
         mocked_ask.return_value = "Mocked Gemini Response"
         yield mocked_ask

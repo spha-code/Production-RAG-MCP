@@ -1,0 +1,239 @@
+// Admin page: sessions, traces (LangSmith-style waterfall), documents & agents.
+// Every value from the server is inserted with textContent, never innerHTML.
+const API = window.location.origin + '/api';
+let tab = 'sessions';
+let agents = [];
+
+// ---------- helpers ----------
+const $ = (id) => document.getElementById(id);
+function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'class') node.className = v;
+        else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+        else node.setAttribute(k, v);
+    }
+    for (const c of children.flat()) {
+        if (c == null || c === false) continue;
+        node.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+    }
+    return node;
+}
+// replaceChildren() would print "null" for skipped parts: drop them first.
+const fill = (node, ...children) => node.replaceChildren(...children.flat().filter(c => c != null && c !== false));
+const key = () => sessionStorage.getItem('adminKey') || '';
+const when = (ts) => ts ? new Date(ts * 1000).toLocaleString() : '';
+const ms = (v) => v == null ? '' : v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${Math.round(v)} ms`;
+const json = (v) => JSON.stringify(v, null, 2);
+
+async function api(path, options = {}) {
+    const res = await fetch(API + path, { ...options, headers: { 'X-Admin-Key': key(), ...(options.headers || {}) } });
+    if (!res.ok) {
+        let detail = res.statusText;
+        try { detail = (await res.json()).detail || detail; } catch (e) { /* not json */ }
+        throw new Error(`${res.status}: ${detail}`);
+    }
+    return res;
+}
+function showError(err) {
+    $('error').hidden = !err;
+    $('error').textContent = err ? `⚠️ ${err.message || err}` : '';
+}
+
+// ---------- stats ----------
+async function loadStats() {
+    const s = await (await api('/admin/stats')).json();
+    const cards = [['sessions', s.sessions], ['answers traced', s.traces], ['errors', s.errors],
+                   ['avg latency', ms(s.avg_ms)], ['👍', s.thumbs_up], ['👎', s.thumbs_down],
+                   ['documents', s.documents], ['agents', s.agents.length]];
+    $('stats').replaceChildren(...cards.map(([label, v]) => el('div', { class: 'stat' }, el('b', {}, v ?? 0), el('span', {}, label))));
+}
+
+// ---------- lists ----------
+async function loadList() {
+    const list = $('list');
+    list.replaceChildren();
+    $('search').hidden = tab !== 'sessions';
+    $('errorsOnlyWrap').hidden = tab !== 'traces';
+    if (tab === 'sessions') {
+        const q = encodeURIComponent($('search').value.trim());
+        const sessions = await (await api(`/admin/sessions?limit=200&search=${q}`)).json();
+        if (!sessions.length) list.appendChild(el('li', {}, 'No sessions yet.'));
+        sessions.forEach(s => list.appendChild(el('li', { onclick: () => { location.hash = `session=${s.id}`; } },
+            el('div', { class: 'title' }, s.title || '(untitled)'),
+            el('div', { class: 'sub' }, el('span', {}, when(s.updated_at)), el('span', {}, `${s.messages} msgs`),
+               s.agent ? el('span', { class: 'pill agent' }, s.agent) : null))));
+    } else if (tab === 'traces') {
+        const status = $('errorsOnly').checked ? '&status=error' : '';
+        const traces = await (await api(`/admin/traces?limit=200${status}`)).json();
+        if (!traces.length) list.appendChild(el('li', {}, 'No traces.'));
+        traces.forEach(t => list.appendChild(el('li', { onclick: () => { location.hash = `trace=${t.id}`; } },
+            el('div', { class: 'title' }, t.input?.query || t.name),
+            el('div', { class: 'sub' },
+               el('span', { class: `pill ${t.status}` }, t.status), el('span', {}, ms(t.duration_ms)),
+               t.output?.agent ? el('span', { class: 'pill agent' }, t.output.agent) : null,
+               t.rating ? el('span', {}, t.rating > 0 ? '👍' : '👎') : null,
+               el('span', {}, when(t.started_at))))));
+    } else {
+        list.appendChild(el('li', {}, 'Documents are listed on the right.'));
+        await showDocuments();
+    }
+}
+
+// ---------- session detail ----------
+async function showSession(id) {
+    const s = await (await api(`/admin/sessions/${encodeURIComponent(id)}`)).json();
+    const detail = $('detail');
+    fill(detail, 
+        el('h2', {}, s.title || '(untitled)'),
+        el('dl', { class: 'kv' },
+            el('dt', {}, 'Session'), el('dd', {}, s.id),
+            el('dt', {}, 'Created'), el('dd', {}, when(s.created_at)),
+            el('dt', {}, 'Last activity'), el('dd', {}, when(s.updated_at)),
+            el('dt', {}, 'Agent'), el('dd', {}, s.agent || '-')),
+        el('div', { class: 'toolbar' },
+            el('button', { onclick: () => exportSession(s.id) }, '⬇ Export JSON'),
+            el('button', { class: 'danger', onclick: () => deleteSession(s.id) }, '🗑 Delete session')),
+        ...s.messages.map(m => el('div', { class: `msg ${m.role}` }, m.content,
+            el('div', { class: 'meta' }, when(m.created_at),
+                m.trace_id ? el('span', {}, ' · ', el('button', { onclick: () => { location.hash = `trace=${m.trace_id}`; } }, 'open trace')) : null))));
+}
+
+async function exportSession(id) {
+    const blob = await (await api(`/admin/sessions/${encodeURIComponent(id)}/export`)).blob();
+    const a = el('a', { href: URL.createObjectURL(blob), download: `session-${id}.json` });
+    a.click();
+    URL.revokeObjectURL(a.href);
+}
+
+async function deleteSession(id) {
+    if (!confirm('Delete this session, its messages and traces? This cannot be undone.')) return;
+    await api(`/admin/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    location.hash = '';
+    fill($('detail'), el('p', { class: 'hint' }, 'Session deleted.'));
+    refresh();
+}
+
+// ---------- trace detail (waterfall) ----------
+async function showTrace(id) {
+    const t = await (await api(`/admin/traces/${encodeURIComponent(id)}`)).json();
+    const total = Math.max(t.duration_ms, 1);
+    const depth = {};
+    t.spans.forEach(s => { depth[s.id] = s.parent_id == null ? 0 : (depth[s.parent_id] ?? 0) + 1; });
+
+    const waterfall = el('div', { class: 'waterfall' });
+    let open = null;
+    t.spans.forEach(s => {
+        const offset = Math.max(0, (s.started_at - t.started_at) * 1000);
+        const bar = el('div', { class: 'bar' });
+        bar.style.left = `${Math.min(99, (offset / total) * 100)}%`;
+        bar.style.width = `${Math.max(0.3, (s.duration_ms / total) * 100)}%`;
+        const name = el('div', { class: 'name' }, `${'  '.repeat(depth[s.id])}${depth[s.id] ? '└ ' : ''}${s.name}`);
+        name.style.paddingLeft = `${depth[s.id] * 14}px`;
+        const row = el('div', { class: `span-row ${s.status === 'error' ? 'err' : ''}` },
+            name, el('div', { class: 'track' }, bar), el('div', { class: 'ms' }, ms(s.duration_ms)));
+        const panel = el('div', { class: 'span-detail' },
+            s.error ? el('div', { class: 'error' }, s.error) : null,
+            el('h4', {}, 'Input'), el('pre', {}, json(s.input)),
+            el('h4', {}, 'Output'), el('pre', {}, json(s.output)));
+        panel.hidden = true;
+        row.addEventListener('click', () => {
+            if (open && open !== panel) { open.hidden = true; open.previousSibling.classList.remove('active'); }
+            panel.hidden = !panel.hidden;
+            row.classList.toggle('active', !panel.hidden);
+            open = panel.hidden ? null : panel;
+        });
+        waterfall.append(row, panel);
+    });
+
+    const out = t.output || {};
+    fill($('detail'), 
+        el('h2', {}, t.input?.query || t.name),
+        el('div', { class: 'toolbar' },
+            el('span', { class: `pill ${t.status}` }, t.status),
+            el('span', { class: 'pill' }, ms(t.duration_ms)),
+            out.agent ? el('span', { class: 'pill agent' }, `agent: ${out.agent}`) : null,
+            out.mode ? el('span', { class: 'pill' }, `mode: ${out.mode}`) : null,
+            out.cached ? el('span', { class: 'pill' }, '⚡ cached') : null,
+            t.meta?.llm_provider ? el('span', { class: 'pill' }, `llm: ${t.meta.llm_provider}`) : null,
+            t.session_id ? el('button', { onclick: () => { location.hash = `session=${t.session_id}`; } }, '↩ session') : null),
+        t.error ? el('div', { class: 'error' }, t.error) : null,
+        el('h3', {}, 'Answer'), el('pre', {}, out.answer || ''),
+        (out.sources || []).length ? el('div', {}, el('h3', {}, 'Sources'),
+            el('ol', {}, ...out.sources.map(s => el('li', {},
+                `${s.file || s.doc_id}${s.page_start != null ? `, p. ${s.page_start}${s.page_end && s.page_end !== s.page_start ? '-' + s.page_end : ''}` : ''}` +
+                `${s.section ? ' - ' + s.section : ''}${s.score != null ? ` (relevance ${s.score})` : ''}`)))) : null,
+        (t.feedback || []).length ? el('div', {}, el('h3', {}, 'Feedback'),
+            ...t.feedback.map(f => el('div', {}, `${f.rating > 0 ? '👍' : '👎'} ${f.comment || ''} · ${when(f.created_at)}`))) : null,
+        el('h3', {}, `Steps (${t.spans.length}) - click a step for its input and output`),
+        waterfall,
+        el('h3', {}, 'Request'), el('pre', {}, json({ input: t.input, meta: t.meta })));
+}
+
+// ---------- documents & agents ----------
+async function showDocuments() {
+    agents = await (await fetch(`${API}/agents`)).json();
+    const docs = await (await api('/admin/documents')).json();
+    const rows = docs.map(d => {
+        const select = el('select', {},
+            el('option', { value: '' }, '(by filename rules)'),
+            ...agents.filter(a => a.id !== 'general').map(a => el('option', { value: a.id }, a.name)));
+        select.value = d.assigned ? d.agent : '';
+        select.addEventListener('change', async () => {
+            try {
+                await api(`/admin/documents/${encodeURIComponent(d.document_id)}/agent`, {
+                    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ agent: select.value || null })
+                });
+                showDocuments();
+            } catch (err) { showError(err); }
+        });
+        return el('tr', {}, el('td', {}, d.filename), el('td', {}, d.total_chunks ?? ''),
+                  el('td', {}, el('span', { class: 'pill agent' }, d.agent)), el('td', {}, select));
+    });
+    fill($('detail'), 
+        el('h2', {}, 'Documents & Agents'),
+        el('p', { class: 'hint' }, 'Each specialist agent searches only its own documents. Documents are assigned by filename rules in agents.json, or here by hand.'),
+        el('ul', {}, ...agents.map(a => el('li', {}, el('b', {}, a.name), ` (${a.id}, ${a.documents} docs): ${a.description}`))),
+        el('table', { class: 'docs' }, el('tr', {}, el('th', {}, 'File'), el('th', {}, 'Chunks'), el('th', {}, 'Agent'), el('th', {}, 'Assign')), ...rows));
+}
+
+// ---------- routing ----------
+async function route() {
+    const [kind, id] = location.hash.slice(1).split('=');
+    try {
+        if (kind === 'trace' && id) await showTrace(id);
+        else if (kind === 'session' && id) await showSession(id);
+        showError(null);
+    } catch (err) { showError(err); }
+}
+
+async function refresh() {
+    if (!key()) { showError(new Error('Enter the admin key (ADMIN_API_KEY from the backend .env).')); return; }
+    try {
+        await Promise.all([loadStats(), loadList()]);
+        showError(null);
+        const hint = document.querySelector('.detail-pane > .hint');
+        if (hint && !location.hash) hint.textContent = 'Pick a session or a trace on the left.';
+    }
+    catch (err) { showError(err); }
+}
+
+document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
+    tab = btn.dataset.tab;
+    refresh();
+}));
+$('keyForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    sessionStorage.setItem('adminKey', $('adminKey').value.trim());   // this tab only, gone when closed
+    $('adminKey').value = '';
+    refresh().then(route);
+});
+$('lockBtn').addEventListener('click', () => { sessionStorage.removeItem('adminKey'); location.reload(); });
+$('refreshBtn').addEventListener('click', refresh);
+$('search').addEventListener('input', () => { clearTimeout(window._t); window._t = setTimeout(refresh, 300); });
+$('errorsOnly').addEventListener('change', refresh);
+window.addEventListener('hashchange', route);
+
+refresh().then(route);

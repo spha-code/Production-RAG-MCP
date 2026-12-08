@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex">
+    <title>RAG Admin · Sessions & Traces</title>
+    <link rel="stylesheet" href="admin.css">
+</head>
+<body>
+<header class="top">
+    <h1>🛠️ RAG Admin</h1>
+    <nav>
+        <button data-tab="sessions" class="tab active">Sessions</button>
+        <button data-tab="traces" class="tab">Traces</button>
+        <button data-tab="documents" class="tab">Documents & Agents</button>
+    </nav>
+    <form id="keyForm" class="key-form" autocomplete="off">
+        <input id="adminKey" type="password" placeholder="Admin key (ADMIN_API_KEY)">
+        <button type="submit">Unlock</button>
+        <button type="button" id="lockBtn" title="Forget the key">Lock</button>
+    </form>
+</header>
+
+<section id="stats" class="stats"></section>
+<div id="error" class="error" hidden></div>
+
+<main class="layout">
+    <aside class="list-pane">
+        <div class="list-tools">
+            <input id="search" type="search" placeholder="Search sessions…">
+            <label id="errorsOnlyWrap" hidden><input type="checkbox" id="errorsOnly"> errors only</label>
+            <button id="refreshBtn" title="Reload">⟳</button>
+        </div>
+        <ul id="list" class="list"></ul>
+    </aside>
+    <section id="detail" class="detail-pane">
+        <p class="hint">Enter the admin key, then pick a session or a trace.</p>
+    </section>
+</main>
+
+<script src="admin.js"></script>
+</body>
+</html>

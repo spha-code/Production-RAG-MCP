@@ -168,6 +168,39 @@ def call_gemini(
         return f"❌ Request failed: {str(e)[:120]}"
 
 # ============================================================
+# QUERY REWRITING (follow-ups -> standalone questions)
+# ============================================================
+REWRITE_PROMPT = """Rewrite the user's last message as one standalone question that can be
+understood without the conversation (resolve "it", "that drug", "and for children?", etc.).
+Keep names, numbers and units exactly. If it is already standalone, return it unchanged.
+Reply with the question only."""
+
+
+def complete(system_prompt: str, question: str, max_tokens: int = 120) -> str:
+    """One short LLM call with the configured provider (no history, low temperature)."""
+    if llm_provider() == "local":
+        return call_local(system_prompt, question, max_tokens, rag=True)
+    answer = ""
+    for model in MODELS:
+        answer = call_gemini(system_prompt, question, model, max_tokens, rag=True)
+        if not answer.startswith("❌"):
+            return answer
+    return answer
+
+
+def rewrite_query(history: list[dict], question: str) -> str:
+    """Standalone version of a follow-up question. Falls back to the original on any error."""
+    if not history:
+        return question
+    convo = "\n".join(f"User: {t['user']}\nAssistant: {t['bot'][:400]}" for t in history[-3:])
+    out = complete(REWRITE_PROMPT, f"Conversation:\n{convo}\n\nLast message: {question}")
+    out = out.strip().strip('"').strip()
+    if not out or out.startswith("❌") or out.startswith("LLM not configured") or len(out) > 400:
+        return question
+    return out
+
+
+# ============================================================
 # MAIN ENTRY (AUTO RAG / LLM)
 # ============================================================
 # ============================================================

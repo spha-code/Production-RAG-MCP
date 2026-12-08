@@ -1,7 +1,8 @@
 const API_BASE = window.location.origin + '/api';
 let uploadQueue = [];
 let isUploading = false;
-let currentThreadId = 'default';
+// Conversation memory lives on the server; the browser only keeps the session id.
+let currentSessionId = localStorage.getItem('ragSessionId') || null;
 let responseTimes = [];
 let chatLog = [];   // every message shown, for Export Chat
 
@@ -12,7 +13,24 @@ document.addEventListener('DOMContentLoaded', () => {
     loadDocumentLibrary();
     setupEventListeners();
     checkBackendConnection();
+    loadAgents();
 });
+
+// ========== AGENTS ==========
+async function loadAgents() {
+    const select = document.getElementById('agentSelect');
+    if (!select) return;
+    try {
+        const agents = await (await fetch(`${API_BASE}/agents`)).json();
+        agents.filter(a => a.id !== 'general').forEach(a => {
+            const opt = document.createElement('option');
+            opt.value = a.id;
+            opt.textContent = `${a.name} (${a.documents} docs)`;
+            opt.title = a.description;
+            select.appendChild(opt);
+        });
+    } catch (err) { /* router still works without the list */ }
+}
 
 function setupEventListeners() {
     const chatInput = document.getElementById('chatInput');
@@ -139,7 +157,11 @@ async function sendMessage() {
         const res = await fetch(`${API_BASE}/chat`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ query, thread_id: currentThreadId })
+            body: JSON.stringify({
+                query,
+                session_id: currentSessionId,
+                agent: document.getElementById('agentSelect')?.value || null
+            })
         });
 
         if (res.status === 429) {
@@ -148,6 +170,14 @@ async function sendMessage() {
         }
 
         const data = await res.json();
+        if (!res.ok) {
+            addChatMessage(`⚠️ ${data.detail || 'Request failed'}`, 'bot', 'system');
+            return;
+        }
+        if (data.session_id) {
+            currentSessionId = data.session_id;
+            localStorage.setItem('ragSessionId', currentSessionId);
+        }
 
         recordResponseTime(Date.now() - startTime);
         addChatMessage(
@@ -156,7 +186,8 @@ async function sendMessage() {
             data.mode || 'general',
             Date.now() - startTime,
             data.sources || [],
-            Boolean(data.cached)
+            Boolean(data.cached),
+            data
         );
 
     } catch (err) {
@@ -171,7 +202,7 @@ async function sendMessage() {
 }
 
 // ========== UI RENDERING ==========
-function addChatMessage(text, sender, mode = 'general', responseTime = null, sources = [], cached = false) {
+function addChatMessage(text, sender, mode = 'general', responseTime = null, sources = [], cached = false, meta = {}) {
     const container = document.getElementById('chatMessages');
     const msgDiv = document.createElement('div');
     msgDiv.className = `message message-${sender}`;
@@ -190,13 +221,31 @@ function addChatMessage(text, sender, mode = 'general', responseTime = null, sou
         contentDiv.appendChild(icon);
     }
 
+    if (sender === 'bot' && meta.agent && meta.agent !== 'general') {
+        const badge = document.createElement('span');
+        badge.className = 'agent-badge';
+        badge.textContent = `🤖 ${meta.agent}`;
+        contentDiv.appendChild(badge);
+    }
+
     const textSpan = document.createElement('span');
     textSpan.className = 'unicode-safe';
-    textSpan.textContent = cleanText; // Safe from XSS
+    renderWithCitations(textSpan, cleanText, sources); // text nodes only: safe from XSS
     contentDiv.appendChild(textSpan);
+
+    if (sender === 'bot' && meta.rewritten_query) {
+        const note = document.createElement('div');
+        note.className = 'rewrite-note';
+        note.textContent = `🔁 Searched as: "${meta.rewritten_query}"`;
+        contentDiv.appendChild(note);
+    }
 
     if (sender === 'bot' && (sources.length || cached)) {
         contentDiv.appendChild(buildSources(sources, cached));
+    }
+
+    if (sender === 'bot' && meta.trace_id) {
+        contentDiv.appendChild(buildFeedback(meta.trace_id));
     }
 
     if (responseTime) {
@@ -225,11 +274,11 @@ function buildSources(sources, cached) {
             const chip = document.createElement('span');
             chip.className = 'source-chip';
             const name = source.file || source.doc_id || 'document';
-            const distance = typeof source.distance === 'number'
-                ? ` · ${source.distance.toFixed(3)}`
-                : '';
-            chip.textContent = `${name}${distance}`;
-            if (source.chunk) chip.title = source.chunk;
+            const num = source.n ? `[${source.n}] ` : '';
+            chip.textContent = `${num}${name}${pageLabel(source)}`;
+            if (source.n) chip.id = `cite-${source.n}-${chatLog.length}`;
+            const score = typeof source.score === 'number' ? `relevance ${source.score.toFixed(2)}\n` : '';
+            chip.title = `${source.section ? source.section + '\n' : ''}${score}${source.chunk || ''}`;
             wrap.appendChild(chip);
         });
     }
@@ -433,12 +482,66 @@ async function healthCheck() {
     }
 }
 
+function pageLabel(source) {
+    if (source.page_start == null) return '';
+    return source.page_end && source.page_end !== source.page_start
+        ? `, pp. ${source.page_start}-${source.page_end}` : `, p. ${source.page_start}`;
+}
+
+// Turn "[1]" in the answer into a small marker that shows its source on hover.
+function renderWithCitations(target, text, sources) {
+    const byNumber = Object.fromEntries((sources || []).filter(s => s.n).map(s => [s.n, s]));
+    text.split(/(\[\d+\])/g).forEach(part => {
+        const m = part.match(/^\[(\d+)\]$/);
+        if (m && byNumber[m[1]]) {
+            const s = byNumber[m[1]];
+            const sup = document.createElement('sup');
+            sup.className = 'citation';
+            sup.textContent = `[${m[1]}]`;
+            sup.title = `${s.file || 'document'}${pageLabel(s)}${s.section ? ' - ' + s.section : ''}`;
+            target.appendChild(sup);
+        } else {
+            target.appendChild(document.createTextNode(part));
+        }
+    });
+}
+
+function buildFeedback(traceId) {
+    const bar = document.createElement('div');
+    bar.className = 'feedback-bar';
+    [['👍', 1], ['👎', -1]].forEach(([icon, rating]) => {
+        const btn = document.createElement('button');
+        btn.className = 'feedback-btn';
+        btn.textContent = icon;
+        btn.title = rating > 0 ? 'Good answer' : 'Bad answer';
+        btn.addEventListener('click', async () => {
+            const comment = rating < 0 ? (prompt('What was wrong? (optional)') || '') : '';
+            await fetch(`${API_BASE}/feedback`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ trace_id: traceId, rating, comment })
+            });
+            bar.querySelectorAll('button').forEach(b => b.disabled = true);
+            btn.classList.add('chosen');
+        });
+        bar.appendChild(btn);
+    });
+    const link = document.createElement('a');
+    link.className = 'trace-link';
+    link.href = `admin.html#trace=${traceId}`;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = 'trace';
+    bar.appendChild(link);
+    return bar;
+}
+
 // Clear Chat: remove all messages except the welcome message.
 function clearChat() {
     const container = document.getElementById('chatMessages');
     while (container.children.length > 1) container.lastElementChild.remove();
     chatLog = [];
-    currentThreadId = `thread-${Date.now()}`;   // start a fresh server-side history too
+    currentSessionId = null;                     // the next message starts a new session
+    localStorage.removeItem('ragSessionId')
     updateChatModeIndicator('general');
     showSystemOutput('Chat cleared.');
 }

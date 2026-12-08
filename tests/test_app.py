@@ -5,7 +5,7 @@ import json
 from fastapi.testclient import TestClient
 
 from backend import reranker
-from backend.app import app, thread_store
+from backend.app import app
 from backend.routes.upload import documents_metadata
 
 
@@ -143,7 +143,6 @@ def test_restart_keeps_cache_when_documents_unchanged(tmp_path, monkeypatch, moc
     """Restarting with the same documents must not throw cached answers away."""
     monkeypatch.chdir(tmp_path)
     documents_metadata.clear()
-    thread_store.clear()
 
     with TestClient(app) as first:
         first.post("/chat", json={"query": "What is the capital of France?"})
@@ -161,7 +160,6 @@ def test_restart_keeps_cache_when_a_document_was_added(tmp_path, monkeypatch, mo
     """A document added while the app was off must not discard cached answers."""
     monkeypatch.chdir(tmp_path)
     documents_metadata.clear()
-    thread_store.clear()
 
     with TestClient(app) as first:
         first.post("/chat", json={"query": "What is the capital of France?"})
@@ -183,7 +181,6 @@ def test_restart_forgets_only_answers_that_used_the_changed_document(tmp_path, m
     """Editing one document must leave the other documents' cached answers alone."""
     monkeypatch.chdir(tmp_path)
     documents_metadata.clear()
-    thread_store.clear()
 
     with TestClient(app) as first:
         def upload(name, text):
@@ -303,7 +300,7 @@ def test_content_question_about_documents_still_uses_rag(client, mock_llm):
 def test_model_is_told_which_file_each_excerpt_came_from(client, mock_llm):
     _upload_ibuprofen(client)
     client.post("/chat", json={"query": "What is the ibuprofen dose?", "k": 1})
-    assert mock_llm.call_args.kwargs["files"] == ["ibuprofen.txt"]
+    assert mock_llm.call_args.kwargs["labels"][0].startswith("ibuprofen.txt")
 
 
 def _upload_text(client, name: str, text: str):
@@ -405,7 +402,6 @@ def test_restart_reindex_keeps_the_real_filename(tmp_path, monkeypatch, mock_llm
     """Startup re-indexing must label chunks with the uploaded name, not 'original.txt'."""
     monkeypatch.chdir(tmp_path)
     documents_metadata.clear()
-    thread_store.clear()
     with TestClient(app) as first:
         _upload_text(first, "label.txt", "Atorvastatin dose is 10 to 80 mg once daily.")
 
