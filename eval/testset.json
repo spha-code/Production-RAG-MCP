@@ -48,6 +48,148 @@
     "reference": "Adults over 75 with diabetes are at high risk and are likely to benefit from moderate-intensity statin therapy, although this should be weighed against life expectancy and the higher risk of adverse events."
   },
   {
+    "question": "What is the highest daily rosuvastatin dose allowed for a patient with severe kidney impairment who is not on dialysis?",
+    "reference": "Such patients should start at 5 mg once daily and should not go above 10 mg once daily.",
+    "sources": [
+      "crestor-rosuvastatin-fda-2026.pdf"
+    ]
+  },
+  {
+    "question": "How much Crestor can a patient who also takes cyclosporine receive?",
+    "reference": "In patients taking cyclosporine, the Crestor dose should not exceed 5 mg once daily.",
+    "sources": [
+      "crestor-rosuvastatin-fda-2026.pdf"
+    ]
+  },
+  {
+    "question": "What Crestor dose range applies to children with heterozygous familial hypercholesterolemia aged 8 to under 10?",
+    "reference": "For children with HeFH aged 8 to less than 10 years, the recommended range is 5 to 10 mg once daily. For those aged 10 and older, it is 5 to 20 mg once daily.",
+    "sources": [
+      "crestor-rosuvastatin-fda-2026.pdf"
+    ]
+  },
+  {
+    "question": "What opening rosuvastatin amount is advised for people of Asian ancestry?",
+    "reference": "Asian patients should start at 5 mg once daily. Risks and benefits should be weighed if their cholesterol is not controlled at doses up to 20 mg once daily.",
+    "sources": [
+      "crestor-rosuvastatin-fda-2026.pdf"
+    ]
+  },
+  {
+    "question": "Does atorvastatin need a lower dose in patients with kidney impairment?",
+    "reference": "No. Renal impairment does not affect plasma concentrations of Lipitor, so the dose is not adjusted. These patients should still be monitored for myopathy.",
+    "sources": [
+      "lipitor-atorvastatin-fda-2024.pdf"
+    ]
+  },
+  {
+    "question": "Can Lipitor be taken together with cyclosporine?",
+    "reference": "Taking cyclosporine (or gemfibrozil) with Lipitor is not recommended because it raises the risk of myopathy and rhabdomyolysis.",
+    "sources": [
+      "lipitor-atorvastatin-fda-2024.pdf"
+    ]
+  },
+  {
+    "question": "From what age can children with heterozygous familial hypercholesterolemia be treated with Lipitor?",
+    "reference": "Lipitor is dosed for pediatric patients with HeFH who are 10 years of age and older.",
+    "sources": [
+      "lipitor-atorvastatin-fda-2024.pdf"
+    ]
+  },
+  {
+    "question": "At what blood pressure does the WHO recommend starting drug treatment in adults with confirmed hypertension?",
+    "reference": "The WHO recommends starting drug treatment when systolic pressure is 140 mmHg or higher, or diastolic pressure is 90 mmHg or higher.",
+    "sources": [
+      "9789240033986-eng.pdf"
+    ]
+  },
+  {
+    "question": "Which drug classes does the WHO accept as first-line therapy for hypertension?",
+    "reference": "Any of three classes: thiazide and thiazide-like agents, ACE inhibitors or angiotensin-receptor blockers, and long-acting dihydropyridine calcium channel blockers.",
+    "sources": [
+      "9789240033986-eng.pdf"
+    ]
+  },
+  {
+    "question": "How often does the WHO suggest seeing patients after their blood pressure medication is started or changed?",
+    "reference": "The WHO suggests a monthly follow-up until the patient reaches the target blood pressure.",
+    "sources": [
+      "9789240033986-eng.pdf"
+    ]
+  },
+  {
+    "question": "When someone needs more than one blood pressure medicine from the start, what format does the WHO prefer and why?",
+    "reference": "The WHO prefers a single-pill combination, which improves adherence and persistence.",
+    "sources": [
+      "9789240033986-eng.pdf"
+    ]
+  },
+  {
+    "question": "What are the five 'rights' that clinical decision support interventions must deliver, according to the CDC module?",
+    "reference": "They must deliver the right information to the right person, in the right intervention format, through the right channel, at the right time in the workflow.",
+    "sources": [
+      "cdc_158919_DS1.pdf"
+    ]
+  },
+  {
+    "question": "Besides reducing medical errors, how else can clinical decision support improve outcomes according to the CDC module?",
+    "reference": "It can reduce unnecessary or duplicate testing, length of stay and hospital-acquired conditions, and hospital readmissions.",
+    "sources": [
+      "cdc_158919_DS1.pdf"
+    ]
+  },
+  {
+    "question": "According to the Million Hearts guide, how many US adults have high blood pressure?",
+    "reference": "One in every three US adults, about 67 million people, has high blood pressure.",
+    "sources": [
+      "cdc_251800_DS1.pdf"
+    ]
+  },
+  {
+    "question": "What two daily sodium levels are the DASH guide's menus written for?",
+    "reference": "The menus are written for 2,300 mg and 1,500 mg of sodium per day. The 1,500 mg level can lower blood pressure further.",
+    "sources": [
+      "nhlbi-dash-guide.pdf"
+    ]
+  },
+  {
+    "question": "According to the NHLBI DASH fact sheet, how common is high blood pressure among American adults?",
+    "reference": "High blood pressure affects nearly half of US adults.",
+    "sources": [
+      "nhlbi-dash-high-blood-pressure.pdf"
+    ]
+  },
+  {
+    "question": "How many layers make up the encoder stack in the original Transformer?",
+    "reference": "The encoder is a stack of 6 identical layers. Each layer has a multi-head self-attention sub-layer and a position-wise feed-forward sub-layer.",
+    "sources": [
+      "attention-is-all-you-need.pdf"
+    ]
+  },
+  {
+    "question": "In the RAG model of Lewis et al., which components handle retrieval and generation?",
+    "reference": "A pre-trained Dense Passage Retriever (DPR) retrieves documents from a dense vector index of Wikipedia. A BART seq2seq model then generates the output, conditioned on those documents and the input.",
+    "sources": [
+      "rag-lewis-2020.pdf"
+    ]
+  },
+  {
+    "question": "Which statin has the higher maximum adult daily dose, rosuvastatin or atorvastatin?",
+    "reference": "Atorvastatin does. Its adult range is 10 to 80 mg once daily, while the rosuvastatin adult range is 5 to 40 mg once daily.",
+    "sources": [
+      "crestor-rosuvastatin-fda-2026.pdf",
+      "lipitor-atorvastatin-fda-2024.pdf"
+    ]
+  },
+  {
+    "question": "How does the WHO's general blood pressure target for hypertensive patients without comorbidities compare with the CDC module's target for patients on medication?",
+    "reference": "The WHO target is below 140/90 mmHg for patients without comorbidities. The CDC module says the target for patients needing drug therapy should generally be below 130/80 mm Hg.",
+    "sources": [
+      "9789240033986-eng.pdf",
+      "cdc_158919_DS1.pdf"
+    ]
+  },
+  {
     "question": "What is the capital of Japan?",
     "reference": null
   },
