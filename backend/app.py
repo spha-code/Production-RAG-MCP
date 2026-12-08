@@ -10,16 +10,18 @@ from datetime import datetime
 import pathlib
 import json
 import re
-from collections import defaultdict
+import numpy as np
 
 # Module-style imports for Docker compatibility
-from backend.gemini_llm import ask_llm, llm_provider, retrieval_mode, select_chunks
+from backend.gemini_llm import (ask_llm, build_prompt, last_call, llm_provider, retrieval_mode,
+                                rewrite_query, select_chunks)
 from backend import reranker, semantic_cache
+from backend.agents import GENERAL, documents_of, load_agents, route
+from backend.store import Store
+from backend.tracing import NoTrace, Trace
 from backend.chunking import CHUNKER_VERSION
 from backend.hybrid import keyword_index, rrf_merge
 from backend.routes.upload import process_document_sync, documents_metadata
-
-thread_store = defaultdict(list)   # thread_id -> list[dict]
 
 # Retrieval is two-stage: Chroma returns this many closest chunks, then the
 # cross-encoder (backend/reranker.py) re-orders them and keeps the best k that
@@ -87,10 +89,13 @@ except Exception as e:
 class ChatRequest(BaseModel):
     query: str
     k: int = 3
-    thread_id: str = "default"
+    session_id: str | None = None  # continue a conversation; a new session is created when empty
+    thread_id: str = "default"     # older name for session_id, still accepted
+    agent: str | None = None       # force a specialist agent; empty = let the router pick
     use_cache: bool = True         # False: skip the semantic cache (e.g. evaluation runs)
 
 class Source(BaseModel):
+    n: int | None = None           # citation number used in the answer, e.g. [1]
     doc_id: str
     file: str = ""
     chunk: str
@@ -103,12 +108,17 @@ class Source(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
     mode: str = "general"          # "rag": chunks sent to the model; "library": answered from the document list
-    sources: list[Source] = []     # the chunks the model was given, in order
+    sources: list[Source] = []     # the chunks the model was given, numbered as cited
     cached: bool = False           # answer replayed from the semantic cache
+    agent: str = GENERAL           # the specialist agent that answered
+    rewritten_query: str | None = None  # standalone form of a follow-up question
+    session_id: str | None = None
+    trace_id: str | None = None    # open it on the admin page to see every step
 
 class SearchRequest(BaseModel):
     query: str
     k: int = 5
+    agent: str | None = None       # search only this agent's documents
 
 class SearchHit(BaseModel):
     doc_id: str
@@ -120,6 +130,11 @@ class SearchHit(BaseModel):
     page_start: int | None = None
     page_end: int | None = None
 
+class FeedbackRequest(BaseModel):
+    trace_id: str
+    rating: int                    # 1 = thumbs up, -1 = thumbs down
+    comment: str = ""
+
 # ---------- retrieval ----------
 def location(meta: dict) -> dict:
     """Section and pages of a chunk, from its Chroma metadata."""
@@ -127,7 +142,35 @@ def location(meta: dict) -> dict:
             "page_start": meta.get("page_start"), "page_end": meta.get("page_end")}
 
 
-def retrieve(query: str, k: int, emb: list[list[float]] | None = None) -> list[dict]:
+def pages_label(meta: dict) -> str:
+    ps, pe = meta.get("page_start"), meta.get("page_end")
+    if ps is None:
+        return ""
+    return f"p. {ps}" if pe in (None, ps) else f"pp. {ps}-{pe}"
+
+
+def citation_label(meta: dict) -> str:
+    """How an excerpt is introduced to the LLM, e.g. 'crestor.pdf, p. 3 - 2.2 Dosage'."""
+    parts = [str(meta.get("file") or "an uploaded document")]
+    if pages_label(meta):
+        parts.append(pages_label(meta))
+    label = ", ".join(parts)
+    return f"{label} - {meta['section']}" if meta.get("section") else label
+
+
+def _brief(h: dict) -> dict:
+    """A hit as shown in a trace: where it is from and how it scored."""
+    m = h["meta"]
+    out = {"file": m.get("file"), "page": pages_label(m) or None, "section": m.get("section") or None,
+           "preview": h["chunk"][:160]}
+    for key in ("distance", "bm25", "score"):
+        if h.get(key) is not None:
+            out[key] = round(float(h[key]), 4)
+    return out
+
+
+def retrieve(query: str, k: int, emb: list[list[float]] | None = None,
+             doc_ids: set[str] | None = None, trace: Trace | None = None) -> list[dict]:
     """Two-stage retrieval shared by /chat and /search.
 
     1. Candidates: the RETRIEVAL_CANDIDATES closest chunks from Chroma (seed rows
@@ -136,38 +179,65 @@ def retrieve(query: str, k: int, emb: list[list[float]] | None = None) -> list[d
     2. The cross-encoder re-orders them; the best k scoring at least
        RERANK_MIN_SCORE are returned, best first.
 
-    Each hit: {"chunk", "meta", "distance", "score"}; distance is None for a
-    chunk only the keyword search found.
+    doc_ids limits the search to those documents (a specialist agent's).
+    Each hit: {"id", "chunk", "meta", "distance", "score"}; distance is None for
+    a chunk only the keyword search found. Every stage is a span in `trace`.
     """
-    if emb is None:
-        emb = app.state.encoder.encode([query]).tolist()
-    res = app.state.collection.query(
-        query_embeddings=emb,
-        n_results=RETRIEVAL_CANDIDATES,
-        where={"doc_id": {"$ne": "seed"}},
-        include=["documents", "metadatas", "distances"],
-    )
-    vector_hits = [
-        {"id": i, "chunk": c, "meta": m or {}, "distance": d}
-        for i, c, m, d in zip(res["ids"][0], res["documents"][0], res["metadatas"][0], res["distances"][0])
-    ] if res.get("ids") else []
+    trace = trace or NoTrace()
+    scope = "all documents" if doc_ids is None else f"{len(doc_ids)} document(s)"
+    with trace.span("retrieve", input={"query": query, "k": k, "scope": scope}) as parent:
+        if doc_ids is not None and not doc_ids:
+            parent.output = {"hits": [], "note": "this agent has no documents"}
+            return []
+        if emb is None:
+            with trace.span("embed_query", input={"model": "all-MiniLM-L6-v2"}) as s:
+                emb = app.state.encoder.encode([query]).tolist()
+                s.output = {"dimensions": len(emb[0])}
 
-    if not rerank_enabled():
-        return [
-            {**h, "score": None} for h in vector_hits
-            if h["distance"] is not None and h["distance"] <= RETRIEVAL_MAX_DISTANCE
-        ][:k]
+        where = {"doc_id": {"$ne": "seed"}} if doc_ids is None else {"doc_id": {"$in": sorted(doc_ids)}}
+        with trace.span("vector_search", input={"n": RETRIEVAL_CANDIDATES, "metric": "cosine"}) as s:
+            res = app.state.collection.query(
+                query_embeddings=emb, n_results=RETRIEVAL_CANDIDATES, where=where,
+                include=["documents", "metadatas", "distances"],
+            )
+            vector_hits = [
+                {"id": i, "chunk": c, "meta": m or {}, "distance": d}
+                for i, c, m, d in zip(res["ids"][0], res["documents"][0], res["metadatas"][0], res["distances"][0])
+            ] if res.get("ids") else []
+            s.output = {"count": len(vector_hits), "top": [_brief(h) for h in vector_hits[:8]]}
 
-    candidates = vector_hits
-    if hybrid_enabled():
-        keyword_hits = keyword_index.search(app.state.collection, query, RETRIEVAL_CANDIDATES)
-        candidates = rrf_merge(vector_hits, keyword_hits, limit=RETRIEVAL_CANDIDATES + 10)
+        if not rerank_enabled():
+            hits = [{**h, "score": None} for h in vector_hits
+                    if h["distance"] is not None and h["distance"] <= RETRIEVAL_MAX_DISTANCE][:k]
+            parent.output = {"mode": "vector only (rerank off)", "max_distance": RETRIEVAL_MAX_DISTANCE,
+                             "hits": [_brief(h) for h in hits]}
+            return hits
 
-    chunks = [h["chunk"] for h in candidates]
-    return [
-        {**candidates[i], "score": score}
-        for i, score in reranker.rerank(app.state.reranker, query, chunks, top_k=k)
-    ]
+        candidates = vector_hits
+        if hybrid_enabled():
+            with trace.span("keyword_search", input={"algorithm": "BM25", "n": RETRIEVAL_CANDIDATES}) as s:
+                keyword_hits = keyword_index.search(app.state.collection, query, RETRIEVAL_CANDIDATES, doc_ids)
+                s.output = {"count": len(keyword_hits), "top": [_brief(h) for h in keyword_hits[:8]]}
+            with trace.span("rrf_merge", input={"lists": 2, "k": 60}) as s:
+                candidates = rrf_merge(vector_hits, keyword_hits, limit=RETRIEVAL_CANDIDATES + 10)
+                vector_ids = {h["id"] for h in vector_hits}
+                s.output = {"candidates": len(candidates),
+                            "keyword_only": sum(h["id"] not in vector_ids for h in candidates)}
+
+        with trace.span("rerank", input={"model": reranker.RERANK_MODEL, "candidates": len(candidates),
+                                         "min_score": reranker.RERANK_MIN_SCORE, "top_k": k}) as s:
+            ranked = reranker.rerank(app.state.reranker, query, [h["chunk"] for h in candidates], top_k=k)
+            hits = [{**candidates[i], "score": score} for i, score in ranked]
+            s.output = {"kept": [_brief(h) for h in hits]}
+        parent.output = {"hits": [_brief(h) for h in hits]}
+        return hits
+
+
+def description_similarity(emb: list[list[float]]) -> dict[str, float]:
+    """Cosine similarity between the question and each agent's description."""
+    q = np.asarray(emb[0], dtype=float)
+    q = q / (np.linalg.norm(q) or 1.0)
+    return {a: float(np.dot(q, v)) for a, v in app.state.agent_embeddings.items()}
 
 # ---------- lifespan: cold-start code ----------
 @asynccontextmanager
@@ -181,6 +251,16 @@ async def lifespan(app: FastAPI):
     print("✅ SentenceTransformer loaded")
     app.state.reranker = reranker.load()
     print("✅ Cross-encoder reranker loaded")
+
+    # Sessions, messages, traces and feedback (SQLite)
+    app.state.store = Store(os.getenv("RAG_DB_PATH", "data/rag.db"))
+    # Specialist agents (agents.json) and their description embeddings for routing
+    app.state.agents = load_agents()
+    specialists = [a for a in app.state.agents.values() if a.id != GENERAL]
+    vectors = app.state.encoder.encode([a.description for a in specialists], normalize_embeddings=True) \
+        if specialists else []
+    app.state.agent_embeddings = {a.id: np.asarray(v) for a, v in zip(specialists, vectors)}
+    print(f"🤖 Agents: {', '.join(app.state.agents)}")
     
     # 2. Initialize ChromaDB
     # Absolute path: Chroma caches clients per path string, so a relative
@@ -320,6 +400,7 @@ async def lifespan(app: FastAPI):
 
     print("🚀 Application startup complete")
     yield
+    app.state.store.close()
 
 # ---------- create FastAPI instance ----------
 app = FastAPI(title="ProductionRAG-MCP", version="0.1.0", lifespan=lifespan)
@@ -349,89 +430,135 @@ if upload_router:
     app.include_router(upload_router, prefix="/upload", tags=["upload"])
     print("✅ Upload router included at /upload")
 
+from backend.routes.admin import router as admin_router  # noqa: E402
+app.include_router(admin_router)
+
 # ---------- ENDPOINTS ----------
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest):
+    """Answer a question. Every step is recorded as a trace (see /admin)."""
+    if not req.query or not req.query.strip():
+        raise HTTPException(status_code=400, detail="Query must not be empty")
+    if req.agent and req.agent not in app.state.agents:
+        raise HTTPException(status_code=400, detail=f"Unknown agent '{req.agent}'. See GET /agents.")
+
+    store = app.state.store
+    legacy = req.thread_id if req.thread_id and req.thread_id != "default" else None
+    session_id = store.ensure_session(req.session_id or legacy, title=req.query.strip())
+    trace = Trace("chat", session_id, input={"query": req.query, "k": req.k, "agent": req.agent,
+                                             "use_cache": req.use_cache})
+    trace.meta = {"llm_provider": llm_provider(), "rerank": rerank_enabled(),
+                  "hybrid": rerank_enabled() and hybrid_enabled()}
     try:
-        # Questions about the collection itself: answer from the document list.
-        # Not cached, so uploads and deletes show up immediately.
-        if is_library_question(req.query):
-            answer = library_answer()
-            thread_store[req.thread_id].append({"user": req.query, "bot": answer})
-            return ChatResponse(answer=answer, mode="library")
-
-        # 1. Retrieve
-        emb = app.state.encoder.encode([req.query]).tolist()
-
-        # 0. Semantic cache: reuse the answer to a question with the same meaning
-        cached = semantic_cache.lookup(app.state.cache, emb) if req.use_cache else None
-        if cached is not None:
-            thread_store[req.thread_id].append({"user": req.query, "bot": cached["answer"]})
-            return ChatResponse(
-                answer=cached["answer"],
-                mode=cached["mode"],
-                sources=[Source(**s) for s in cached["sources"]],
-                cached=True,
-            )
-
-        # Vector search + cross-encoder rerank; weak matches are already dropped.
-        hits = retrieve(req.query, min(req.k, 5), emb=emb)
-        chunks = [h["chunk"] for h in hits]
-        metas = [h["meta"] for h in hits]
-
-        # Did document chunks actually reach the model? "general" means Gemini
-        # answered from its own knowledge, so no embedding influenced the answer.
-        mode = retrieval_mode(req.query, chunks)
-        sent = set(select_chunks(chunks)) if mode == "rag" else set()
-
-        sources: list[Source] = []
-        for h in hits:
-            if h["chunk"].strip() not in sent:
-                continue
-            sources.append(Source(
-                doc_id=str(h["meta"].get("doc_id", "")),
-                file=str(h["meta"].get("file", "")),
-                chunk=h["chunk"][:300],
-                distance=round(float(h["distance"]), 4) if h["distance"] is not None else None,
-                score=None if h["score"] is None else round(h["score"], 3),
-                **location(h["meta"]),
-            ))
-
-        # Which documents does this answer rest on? Stored with the cache entry
-        # so editing/deleting a document only invalidates the answers that used it.
-        doc_ids = {s.doc_id for s in sources if s.doc_id}
-
-        # Level 1: server-side trace of what retrieval offered the model.
-        if sources:
-            detail = ", ".join(
-                f"{s.file or s.doc_id} (score {s.score}, distance {s.distance})" for s in sources
-            )
-            print(f"🔎 Retrieval: mode=rag, {len(sources)} chunk(s) sent: {detail}")
-        else:
-            print(
-                f"🔎 Retrieval: mode={mode}, {len(chunks)} chunk(s) retrieved, "
-                f"0 sent to the model"
-            )
-
-        # 2. History & LLM
-        files = [str((m or {}).get("file", "")) for m in metas]
-        answer = ask_llm(req.query, chunks, files=files)
-        if req.use_cache:
-            semantic_cache.save(
-                app.state.cache, emb, req.query, answer, doc_ids, mode,
-                [s.model_dump() for s in sources],
-            )
-
-        # 3. Save History
-        thread_store[req.thread_id].append({"user": req.query, "bot": answer})
-        if len(thread_store[req.thread_id]) > 20:
-            thread_store[req.thread_id] = thread_store[req.thread_id][-20:]
-            
-        return ChatResponse(answer=answer, mode=mode, sources=sources)
+        resp = answer_question(req, session_id, trace)
+        trace.finish(output={"answer": resp.answer, "mode": resp.mode, "agent": resp.agent,
+                             "cached": resp.cached, "sources": [s.model_dump(exclude={"chunk"}) for s in resp.sources]})
     except Exception as e:
         print(f"❌ CHAT ERROR: {e}")
-        return ChatResponse(answer="💬 I encountered an error. Please check backend logs.")
+        trace.finish(error=e)
+        resp = ChatResponse(answer="💬 I encountered an error. The trace on the admin page has the details.",
+                            mode="error")
+    resp.session_id, resp.trace_id = session_id, trace.id
+
+    store.add_message(session_id, "user", req.query.strip())
+    store.add_message(session_id, "assistant", resp.answer, trace.id)
+    store.touch_session(session_id, resp.agent)
+    store.save_trace(*trace.export())
+    return resp
+
+
+def answer_question(req: ChatRequest, session_id: str, trace: Trace) -> ChatResponse:
+    store, agents = app.state.store, app.state.agents
+
+    with trace.span("load_history") as s:
+        history = store.history(session_id)
+        s.output = {"turns": len(history)}
+
+    # Questions about the collection itself: answer from the document list.
+    # Not cached, so uploads and deletes show up immediately.
+    if is_library_question(req.query):
+        with trace.span("library_answer") as s:
+            answer = library_answer()
+            s.output = {"documents": len(documents_metadata)}
+        return ChatResponse(answer=answer, mode="library")
+
+    # Follow-ups ("and for children?") become standalone questions for retrieval.
+    query = req.query.strip()
+    if history:
+        with trace.span("rewrite_query", input={"question": query, "history_turns": len(history)}) as s:
+            query = rewrite_query(history, query)
+            s.output = {"standalone": query, "changed": query != req.query.strip()}
+    rewritten = query if query != req.query.strip() else None
+
+    k = max(1, min(req.k, 5))
+    with trace.span("embed_query", input={"model": "all-MiniLM-L6-v2"}) as s:
+        emb = app.state.encoder.encode([query]).tolist()
+        s.output = {"dimensions": len(emb[0])}
+
+    # Pick the specialist agent, then search only its documents.
+    with trace.span("route", input={"requested": req.agent}) as s:
+        routed_hits = None
+        if req.agent:
+            agent_id, scores = req.agent, {"forced": True}
+        else:
+            routed_hits = retrieve(query, k, emb=emb, trace=trace)
+            agent_id, scores = route(routed_hits, description_similarity(emb), agents, documents_metadata)
+        agent = agents[agent_id]
+        s.output = {"agent": agent_id, "name": agent.name, "scores": scores}
+
+    if agent_id == GENERAL and routed_hits is not None:
+        hits = routed_hits                         # already searched everything
+    else:
+        doc_ids = None if agent_id == GENERAL else documents_of(agent, documents_metadata)
+        hits = retrieve(query, k, emb=emb, doc_ids=doc_ids, trace=trace)
+
+    # Semantic cache: reuse the answer to a question with the same meaning.
+    use_cache = req.use_cache and not req.agent
+    if use_cache:
+        with trace.span("cache_lookup", input={"max_distance": semantic_cache.CACHE_MAX_DISTANCE}) as s:
+            cached = semantic_cache.lookup(app.state.cache, emb)
+            s.output = {"hit": cached is not None}
+        if cached is not None:
+            return ChatResponse(answer=cached["answer"], mode=cached["mode"], cached=True, agent=agent_id,
+                                sources=[Source(**src) for src in cached["sources"]],
+                                rewritten_query=rewritten)
+
+    # Which chunks actually go to the model, numbered for citations.
+    chunks = [h["chunk"] for h in hits]
+    mode = retrieval_mode(query, chunks)
+    sent = select_chunks(chunks) if mode == "rag" else []
+    by_text = {h["chunk"].strip(): h for h in hits}
+    sent_hits = [by_text[c] for c in sent if c in by_text]
+    labels = [citation_label(h["meta"]) for h in sent_hits]
+    sources = [
+        Source(n=i, doc_id=str(h["meta"].get("doc_id", "")), file=str(h["meta"].get("file", "")),
+               chunk=h["chunk"][:300],
+               distance=round(float(h["distance"]), 4) if h["distance"] is not None else None,
+               score=None if h["score"] is None else round(h["score"], 3), **location(h["meta"]))
+        for i, h in enumerate(sent_hits, 1)
+    ]
+
+    with trace.span("build_prompt", input={"mode": mode, "excerpts": len(sent), "agent": agent_id}) as s:
+        system_prompt, _ = build_prompt(query, [h["chunk"] for h in sent_hits], labels=labels,
+                                        instructions=agent.instructions)
+        s.output = {"system_prompt": system_prompt, "history_turns": len(history)}
+
+    with trace.span("llm", input={"provider": llm_provider(), "question": query}) as s:
+        answer = ask_llm(query, [h["chunk"] for h in sent_hits], labels=labels, history=history,
+                         instructions=agent.instructions)
+        s.output = {"answer": answer, "model": last_call.get("model"), "provider": last_call.get("provider")}
+        failed = not isinstance(answer, str) or answer.startswith("❌")
+        if failed:
+            s.status, s.error = "error", str(answer)[:300]
+
+    if use_cache and not failed:
+        with trace.span("cache_save"):
+            semantic_cache.save(app.state.cache, emb, query, answer,
+                                {src.doc_id for src in sources if src.doc_id}, mode,
+                                [src.model_dump() for src in sources])
+
+    return ChatResponse(answer=answer, mode=mode, sources=sources, agent=agent_id, rewritten_query=rewritten)
 
 @app.post("/search", response_model=list[SearchHit])
 async def search(req: SearchRequest):
@@ -443,6 +570,11 @@ async def search(req: SearchRequest):
     if not req.query or not req.query.strip():
         raise HTTPException(status_code=400, detail="Query must not be empty")
 
+    if req.agent and req.agent not in app.state.agents:
+        raise HTTPException(status_code=400, detail=f"Unknown agent '{req.agent}'")
+    doc_ids = None
+    if req.agent and req.agent != GENERAL:
+        doc_ids = documents_of(app.state.agents[req.agent], documents_metadata)
     k = max(1, min(req.k, RETRIEVAL_CANDIDATES))
     return [
         SearchHit(
@@ -453,8 +585,35 @@ async def search(req: SearchRequest):
             score=None if h["score"] is None else round(h["score"], 3),
             **location(h["meta"]),
         )
-        for h in retrieve(req.query.strip(), k)
+        for h in retrieve(req.query.strip(), k, doc_ids=doc_ids)
     ]
+
+@app.get("/agents")
+async def list_agents():
+    """The specialist agents and how many documents each one searches."""
+    return [{"id": a.id, "name": a.name, "description": a.description,
+             "documents": len(documents_of(a, documents_metadata))}
+            for a in app.state.agents.values()]
+
+
+@app.get("/sessions/{session_id}")
+async def get_session(session_id: str):
+    """A conversation's messages. The session id (random, 128 bits) is the access key."""
+    session = app.state.store.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return session
+
+
+@app.post("/feedback")
+async def feedback(req: FeedbackRequest):
+    """Thumbs up (1) or down (-1) on an answer, shown next to its trace."""
+    if req.rating not in (1, -1):
+        raise HTTPException(status_code=400, detail="rating must be 1 or -1")
+    if not app.state.store.add_feedback(req.trace_id, req.rating, req.comment):
+        raise HTTPException(status_code=404, detail="Trace not found")
+    return {"ok": True}
+
 
 @app.get("/health")
 async def health_check():

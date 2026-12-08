@@ -1,0 +1,203 @@
+# backend/store.py - sessions, messages, traces and feedback in one SQLite file
+"""
+Python's built-in sqlite3, no extra service. One file (data/rag.db by default,
+RAG_DB_PATH to change it) holds:
+
+  sessions  one conversation: id, title, agent, timestamps
+  messages  user and assistant turns, each assistant turn linked to its trace
+  traces    one per /chat call: input, output, status, total time, metadata
+  spans     the steps inside a trace (route, retrieve, rerank, llm, ...), nested
+  feedback  thumbs up/down (+ comment) on an answer, keyed by trace
+"""
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, title TEXT, agent TEXT,
+    created_at REAL, updated_at REAL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL, content TEXT NOT NULL, trace_id TEXT, created_at REAL
+);
+CREATE TABLE IF NOT EXISTS traces (
+    id TEXT PRIMARY KEY, session_id TEXT, name TEXT, input TEXT, output TEXT,
+    status TEXT, error TEXT, started_at REAL, duration_ms REAL, meta TEXT
+);
+CREATE TABLE IF NOT EXISTS spans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id TEXT NOT NULL REFERENCES traces(id) ON DELETE CASCADE,
+    parent_id INTEGER, name TEXT, started_at REAL, duration_ms REAL,
+    input TEXT, output TEXT, status TEXT, error TEXT
+);
+CREATE TABLE IF NOT EXISTS feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id TEXT NOT NULL, rating INTEGER NOT NULL, comment TEXT, created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id, id);
+"""
+
+
+def _dump(value) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _load(text):
+    return json.loads(text) if text else None
+
+
+class Store:
+    def __init__(self, path: str):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(path, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        with self._lock:
+            self._db.execute("PRAGMA foreign_keys = ON")
+            self._db.execute("PRAGMA journal_mode = WAL")
+            self._db.executescript(SCHEMA)
+
+    def _run(self, sql: str, params=()) -> list[sqlite3.Row]:
+        with self._lock:
+            cur = self._db.execute(sql, params)
+            rows = cur.fetchall()
+            self._db.commit()
+            return rows
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+    # ---------- sessions ----------
+    def ensure_session(self, session_id: str | None, title: str = "", agent: str = "") -> str:
+        session_id = session_id or uuid.uuid4().hex
+        now = time.time()
+        self._run("INSERT OR IGNORE INTO sessions (id, title, agent, created_at, updated_at) "
+                  "VALUES (?, ?, ?, ?, ?)", (session_id, title[:80], agent, now, now))
+        return session_id
+
+    def touch_session(self, session_id: str, agent: str = ""):
+        self._run("UPDATE sessions SET updated_at = ?, agent = COALESCE(NULLIF(?, ''), agent) WHERE id = ?",
+                  (time.time(), agent, session_id))
+
+    def list_sessions(self, limit: int = 100, offset: int = 0, search: str = "") -> list[dict]:
+        rows = self._run("""
+            SELECT s.*, COUNT(m.id) AS messages
+            FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
+            WHERE s.title LIKE ? OR s.id LIKE ?
+            GROUP BY s.id ORDER BY s.updated_at DESC LIMIT ? OFFSET ?""",
+            (f"%{search}%", f"{search}%", limit, offset))
+        return [dict(r) for r in rows]
+
+    def get_session(self, session_id: str) -> dict | None:
+        rows = self._run("SELECT * FROM sessions WHERE id = ?", (session_id,))
+        if not rows:
+            return None
+        session = dict(rows[0])
+        session["messages"] = [dict(r) for r in self._run(
+            "SELECT role, content, trace_id, created_at FROM messages WHERE session_id = ? ORDER BY id",
+            (session_id,))]
+        return session
+
+    def delete_session(self, session_id: str) -> bool:
+        trace_ids = [r["id"] for r in self._run("SELECT id FROM traces WHERE session_id = ?", (session_id,))]
+        for tid in trace_ids:
+            self._run("DELETE FROM feedback WHERE trace_id = ?", (tid,))
+        self._run("DELETE FROM traces WHERE session_id = ?", (session_id,))
+        return bool(self._run("DELETE FROM sessions WHERE id = ? RETURNING id", (session_id,)))
+
+    # ---------- messages ----------
+    def add_message(self, session_id: str, role: str, content: str, trace_id: str | None = None):
+        self._run("INSERT INTO messages (session_id, role, content, trace_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                  (session_id, role, content, trace_id, time.time()))
+
+    def history(self, session_id: str, turns: int = 6) -> list[dict]:
+        """The last `turns` user/assistant pairs, oldest first: [{"user", "bot"}]."""
+        rows = self._run("SELECT role, content FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                         (session_id, turns * 2))
+        pairs, bot = [], None
+        for r in rows:                      # newest first
+            if r["role"] == "assistant":
+                bot = r["content"]
+            elif bot is not None:
+                pairs.append({"user": r["content"], "bot": bot})
+                bot = None
+        return pairs[::-1]
+
+    # ---------- traces ----------
+    def save_trace(self, trace: dict, spans: list[dict]):
+        self._run("""INSERT OR REPLACE INTO traces
+            (id, session_id, name, input, output, status, error, started_at, duration_ms, meta)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (trace["id"], trace.get("session_id"), trace["name"], _dump(trace.get("input")),
+             _dump(trace.get("output")), trace["status"], trace.get("error"),
+             trace["started_at"], trace["duration_ms"], _dump(trace.get("meta"))))
+        ids = {}
+        for s in spans:                     # parents always come before children
+            rows = self._run("""INSERT INTO spans
+                (trace_id, parent_id, name, started_at, duration_ms, input, output, status, error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
+                (trace["id"], ids.get(s.get("parent")), s["name"], s["started_at"], s["duration_ms"],
+                 _dump(s.get("input")), _dump(s.get("output")), s["status"], s.get("error")))
+            ids[s["key"]] = rows[0]["id"]
+
+    def list_traces(self, limit: int = 100, offset: int = 0, session_id: str | None = None,
+                    status: str | None = None) -> list[dict]:
+        where, params = [], []
+        if session_id:
+            where.append("t.session_id = ?"); params.append(session_id)
+        if status:
+            where.append("t.status = ?"); params.append(status)
+        sql = ("SELECT t.id, t.session_id, t.name, t.input, t.output, t.status, t.started_at, t.duration_ms, "
+               "t.meta, (SELECT rating FROM feedback f WHERE f.trace_id = t.id ORDER BY f.id DESC LIMIT 1) AS rating "
+               "FROM traces t" + (" WHERE " + " AND ".join(where) if where else "") +
+               " ORDER BY t.started_at DESC LIMIT ? OFFSET ?")
+        out = []
+        for r in self._run(sql, (*params, limit, offset)):
+            d = dict(r)
+            d["input"], d["output"], d["meta"] = _load(d["input"]), _load(d["output"]), _load(d["meta"])
+            out.append(d)
+        return out
+
+    def get_trace(self, trace_id: str) -> dict | None:
+        rows = self._run("SELECT * FROM traces WHERE id = ?", (trace_id,))
+        if not rows:
+            return None
+        t = dict(rows[0])
+        for k in ("input", "output", "meta"):
+            t[k] = _load(t[k])
+        t["spans"] = []
+        for r in self._run("SELECT * FROM spans WHERE trace_id = ? ORDER BY id", (trace_id,)):
+            s = dict(r)
+            s["input"], s["output"] = _load(s["input"]), _load(s["output"])
+            t["spans"].append(s)
+        t["feedback"] = [dict(r) for r in self._run(
+            "SELECT rating, comment, created_at FROM feedback WHERE trace_id = ? ORDER BY id", (trace_id,))]
+        return t
+
+    # ---------- feedback ----------
+    def add_feedback(self, trace_id: str, rating: int, comment: str = "") -> bool:
+        if not self._run("SELECT 1 FROM traces WHERE id = ?", (trace_id,)):
+            return False
+        self._run("INSERT INTO feedback (trace_id, rating, comment, created_at) VALUES (?, ?, ?, ?)",
+                  (trace_id, rating, comment[:1000], time.time()))
+        return True
+
+    # ---------- dashboard ----------
+    def stats(self) -> dict:
+        row = self._run("""SELECT
+            (SELECT COUNT(*) FROM sessions) AS sessions,
+            (SELECT COUNT(*) FROM traces) AS traces,
+            (SELECT COUNT(*) FROM traces WHERE status = 'error') AS errors,
+            (SELECT AVG(duration_ms) FROM traces) AS avg_ms,
+            (SELECT COUNT(*) FROM feedback WHERE rating > 0) AS thumbs_up,
+            (SELECT COUNT(*) FROM feedback WHERE rating < 0) AS thumbs_down""")[0]
+        return dict(row)

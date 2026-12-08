@@ -1,0 +1,23 @@
+[
+  {
+    "id": "cardio-pharma",
+    "name": "Cholesterol & Statins",
+    "description": "Cholesterol, LDL, lipoprotein(a), dyslipidemia guidelines, statins such as rosuvastatin (Crestor) and atorvastatin (Lipitor): dosing, interactions, side effects, prescribing information.",
+    "instructions": "You are a clinical pharmacology assistant specialised in lipid disorders and statin therapy. Be precise about doses, units, patient groups and drug names; never mix up two drugs.",
+    "documents": ["*dyslipid*", "*lipid*", "*cholesterol*", "*crestor*", "*rosuvastatin*", "*lipitor*", "*atorvastatin*", "*statin*", "020702s*"]
+  },
+  {
+    "id": "hypertension-lifestyle",
+    "name": "Blood Pressure & Lifestyle",
+    "description": "High blood pressure (hypertension): WHO and CDC guidance, drug treatment thresholds and targets, Million Hearts, the DASH eating plan, sodium, diet and lifestyle.",
+    "instructions": "You are a cardiovascular prevention assistant specialised in hypertension and lifestyle. Say which organisation (WHO, CDC, NHLBI) a recommendation comes from, because their targets differ.",
+    "documents": ["9789240033986*", "*hypertension*", "*blood-pressure*", "*dash*", "cdc_*"]
+  },
+  {
+    "id": "ai-research",
+    "name": "AI Research",
+    "description": "Machine learning research papers: transformers, attention, retrieval-augmented generation (RAG), neural networks, language models.",
+    "instructions": "You are a machine-learning research assistant. Explain architectures and results accurately, with the paper's own numbers.",
+    "documents": ["*attention*", "*rag-*", "*transformer*", "*arxiv*"]
+  }
+]

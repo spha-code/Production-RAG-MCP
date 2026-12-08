@@ -77,3 +77,6 @@ backend/chroma/
 
 # Local copies of Docker data (docker cp backups)
 docker-backup/
+
+# Sessions and traces (SQLite)
+data/

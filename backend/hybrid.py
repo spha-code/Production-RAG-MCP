@@ -51,14 +51,16 @@ class KeywordIndex:
         self._bm25 = BM25Okapi([tokenize(d) for d in self._docs]) if self._docs else None
         self._key = key
 
-    def search(self, collection, query: str, n: int) -> list[dict]:
-        """Top n chunks by BM25, best first, only those sharing a word with the query."""
+    def search(self, collection, query: str, n: int, doc_ids: set[str] | None = None) -> list[dict]:
+        """Top n chunks by BM25, best first, only those sharing a word with the query
+        (and, when doc_ids is given, only chunks of those documents)."""
         self._ensure(collection)
         terms = tokenize(query)
         if self._bm25 is None or not terms:
             return []
         scores = self._bm25.get_scores(terms)
-        best = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:n]
+        allowed = range(len(scores)) if doc_ids is None else             [i for i in range(len(scores)) if self._metas[i].get("doc_id") in doc_ids]
+        best = sorted(allowed, key=lambda i: scores[i], reverse=True)[:n]
         return [{"id": self._ids[i], "chunk": self._docs[i], "meta": self._metas[i],
                  "distance": None, "bm25": float(scores[i])}
                 for i in best if scores[i] > 0]
