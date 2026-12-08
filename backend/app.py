@@ -19,6 +19,8 @@ from backend import reranker, semantic_cache
 from backend.agents import GENERAL, documents_of, load_agents, route
 from backend.store import Store
 from backend.tracing import NoTrace, Trace
+from backend import security
+from fastapi import Depends
 from backend.chunking import CHUNKER_VERSION
 from backend.hybrid import keyword_index, rrf_merge
 from backend.routes.upload import process_document_sync, documents_metadata
@@ -261,6 +263,9 @@ async def lifespan(app: FastAPI):
         if specialists else []
     app.state.agent_embeddings = {a.id: np.asarray(v) for a, v in zip(specialists, vectors)}
     print(f"🤖 Agents: {', '.join(app.state.agents)}")
+    app.state.rate_limiter = security.RateLimiter()
+    if not os.getenv("ADMIN_API_KEY"):
+        print("⚠️ ADMIN_API_KEY is not set: the admin page is off and anyone can delete documents")
     
     # 2. Initialize ChromaDB
     # Absolute path: Chroma caches clients per path string, so a relative
@@ -410,19 +415,30 @@ app = FastAPI(title="ProductionRAG-MCP", version="0.1.0", lifespan=lifespan)
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
     start_time = time.perf_counter()
+    # Reject oversized uploads before reading them (the route checks the real size too).
+    length = request.headers.get("content-length")
+    if request.url.path.startswith("/upload") and length and length.isdigit()             and int(length) > security.max_upload_bytes() + 1024 * 1024:
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"detail": f"File too large: at most {os.getenv('MAX_UPLOAD_MB', '50')} MB"},
+                            status_code=413)
     response = await call_next(request)
+    for header, value in security.SECURITY_HEADERS.items():
+        response.headers.setdefault(header, value)
+    if request.url.path.startswith(security.NO_STORE_PREFIXES):
+        response.headers["Cache-Control"] = "no-store"
     process_time = time.perf_counter() - start_time
     print(f"DEBUG: {request.method} {request.url.path} | Status: {response.status_code} | Time: {process_time:.4f}s")
     response.headers["X-Process-Time"] = str(process_time)
     return response
 
+# Only these origins may call the API from a browser (CORS_ORIGINS to change).
+# The web UI is served from the same origin through nginx, so it needs none.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], 
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["*"]
+    allow_origins=security.cors_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["Content-Type", "X-Admin-Key"],
 )
 
 # ---------- include routers ----------
@@ -435,11 +451,13 @@ app.include_router(admin_router)
 
 # ---------- ENDPOINTS ----------
 
-@app.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest):
-    """Answer a question. Every step is recorded as a trace (see /admin)."""
-    if not req.query or not req.query.strip():
-        raise HTTPException(status_code=400, detail="Query must not be empty")
+@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(security.limit_chat)])
+def chat(req: ChatRequest):
+    """Answer a question. Every step is recorded as a trace (see /admin).
+
+    A plain def on purpose: FastAPI runs it in a worker thread, so a slow LLM
+    call does not freeze the server for everyone else (an async def would)."""
+    req.query = security.check_query(req.query)
     if req.agent and req.agent not in app.state.agents:
         raise HTTPException(status_code=400, detail=f"Unknown agent '{req.agent}'. See GET /agents.")
 
@@ -560,16 +578,14 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace) -> ChatResp
 
     return ChatResponse(answer=answer, mode=mode, sources=sources, agent=agent_id, rewritten_query=rewritten)
 
-@app.post("/search", response_model=list[SearchHit])
-async def search(req: SearchRequest):
+@app.post("/search", response_model=list[SearchHit], dependencies=[Depends(security.limit_chat)])
+def search(req: SearchRequest):
     """Return the chunks a question would retrieve, without calling the LLM.
 
     Used by the MCP server so both interfaces share the same collection,
     seed filtering and reranking.
     """
-    if not req.query or not req.query.strip():
-        raise HTTPException(status_code=400, detail="Query must not be empty")
-
+    req.query = security.check_query(req.query)
     if req.agent and req.agent not in app.state.agents:
         raise HTTPException(status_code=400, detail=f"Unknown agent '{req.agent}'")
     doc_ids = None
@@ -589,7 +605,7 @@ async def search(req: SearchRequest):
     ]
 
 @app.get("/agents")
-async def list_agents():
+def list_agents():
     """The specialist agents and how many documents each one searches."""
     return [{"id": a.id, "name": a.name, "description": a.description,
              "documents": len(documents_of(a, documents_metadata))}
@@ -597,7 +613,7 @@ async def list_agents():
 
 
 @app.get("/sessions/{session_id}")
-async def get_session(session_id: str):
+def get_session(session_id: str):
     """A conversation's messages. The session id (random, 128 bits) is the access key."""
     session = app.state.store.get_session(session_id)
     if not session:
@@ -606,8 +622,9 @@ async def get_session(session_id: str):
 
 
 @app.post("/feedback")
-async def feedback(req: FeedbackRequest):
+def feedback(req: FeedbackRequest, request: Request):
     """Thumbs up (1) or down (-1) on an answer, shown next to its trace."""
+    security.limit_chat(request)
     if req.rating not in (1, -1):
         raise HTTPException(status_code=400, detail="rating must be 1 or -1")
     if not app.state.store.add_feedback(req.trace_id, req.rating, req.comment):
