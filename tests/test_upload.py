@@ -1,6 +1,8 @@
 # tests/test_upload.py
 import io
 
+from scripts.bulk_upload import upload_folder
+
 TEXT = b"Ibuprofen typical adult dose is 200-400 mg every 4 to 6 hours."
 
 
@@ -71,3 +73,19 @@ def test_get_supported_types(client):
     assert response.status_code == 200
     extensions = response.json()["supported_extensions"]
     assert ".pdf" in extensions and ".docx" in extensions
+
+
+def test_bulk_upload_uploads_folder_and_skips_duplicates(client, tmp_path):
+    folder = tmp_path / "batch"
+    folder.mkdir()
+    (folder / "a.txt").write_text("Rosuvastatin is a statin that lowers LDL cholesterol.")
+    (folder / "b.md").write_text("The DASH diet is rich in fruits and vegetables.")
+    (folder / "a-copy.txt").write_text("Rosuvastatin is a statin that lowers LDL cholesterol.")
+    (folder / "notes.xyz").write_text("ignored: unsupported extension")
+
+    report = upload_folder(folder, client.post)
+
+    assert report["uploaded"] == ["a-copy.txt", "b.md"]   # sorted: a-copy.txt comes first
+    assert report["duplicate"] == ["a.txt"]
+    assert report["failed"] == []
+    assert client.get("/upload/documents").json()["total_documents"] == 2

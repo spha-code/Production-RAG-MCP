@@ -96,6 +96,7 @@ chroma/               Vector DB, generated, git-ignored
 web/                  Chat UI (HTML/JS/CSS)
 deploy/               nginx configs (local and Docker)
 tests/                pytest tests (run in a temp folder)
+scripts/              bulk_upload.py: upload a whole folder
 eval/                 RAGAS answer-quality evaluation (test set, script, results)
 test_docs/            Sample files to upload
 ```
@@ -119,11 +120,11 @@ The tests check that the code works; the evaluation checks how *good* the answer
 | `context_precision` | Were the retrieved chunks relevant, with the useful ones first? |
 | `context_recall` | Did retrieval find everything the reference answer needs? |
 
-`eval/testset.json` holds questions about the uploaded 2026 cholesterol guideline, each with a reference answer, plus off-topic questions (no reference) that should be answered in `general` mode.
+`eval/testset.json` holds questions about the 2026 cholesterol guideline and the documents in `test_docs/eval-corpus/` (statin labels, WHO and CDC hypertension guidance, DASH, two ML papers), each with a reference answer and, for the corpus questions, the `sources` that contain it. Some questions need two documents or must pick the right one among similar ones (Crestor vs. Lipitor). There are also off-topic questions (no reference) that should be answered in `general` mode.
 
 The judge is a local model behind any OpenAI-compatible server, by default Qwen4 on llama.cpp:
 
-1. Start the backend with the guideline uploaded (`docker compose up -d`).
+1. Start the backend with the guideline and the eval corpus uploaded (`docker compose up -d`, then `uv run python -m scripts.bulk_upload test_docs/eval-corpus`).
 2. Start the judge: `llama-server ... --jinja --port 8081`.
 3. Run:
 
@@ -135,6 +136,13 @@ uv run python -m eval.run_eval --label rerank   # name the run
 
 Answers come from the real app (Gemini, cache bypassed with `use_cache: false`). Results print as a table and are saved to `eval/results/<date>_<label>.json`, so a change such as reranking can be compared with the baseline. Scores come from an LLM judge: compare runs with each other rather than reading them as absolute truth.
 
-## Not implemented yet
+## Bulk upload
 
-Bulk folder upload.
+Upload every supported file in a folder (backend must be running):
+
+```bash
+uv run python -m scripts.bulk_upload test_docs/eval-corpus
+uv run python -m scripts.bulk_upload my_docs/ --recursive --backend http://127.0.0.1:8000
+```
+
+Files whose text matches a document that is already uploaded are skipped (the backend returns `409`), so running it twice on the same folder is safe.
