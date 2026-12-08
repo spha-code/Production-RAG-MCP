@@ -73,7 +73,7 @@ docker cp rag-backend:/app/chroma ./docker-backup/
 |---|---|---|
 | `POST` | `/chat` | Ask a question: `{"query": "...", "k": 3, "use_cache": true}` (`use_cache: false` skips the semantic cache) → `{"answer": "...", "mode": "rag"\|"general"\|"library", "sources": [...], "cached": false}`. `sources` lists the chunks sent to the model, best first (`doc_id`, `file`, `chunk`, `distance` from vector search, `score` from the reranker). |
 | `POST` | `/search` | Retrieval only: `{"query": "...", "k": 5}` → `[{"doc_id", "file", "chunk", "distance", "score"}]`, reranked, best first. No LLM call; used by the MCP server. |
-| `POST` | `/upload/` | Upload a file (multipart: `file`, optional `metadata`, `chunk_size`, `chunk_overlap`) |
+| `POST` | `/upload/` | Upload a file (multipart: `file`, optional `metadata`, `chunk_size`, `chunk_overlap`). Returns `409` if a document with the same extracted text already exists, whatever its filename. |
 | `GET` | `/upload/documents` | List uploaded documents |
 | `GET` | `/upload/documents/{id}` | One document's metadata |
 | `GET` | `/upload/documents/{id}/text` | Extracted text of a document (PDF/DOCX/TXT/MD/CSV) |

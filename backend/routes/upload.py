@@ -159,6 +159,12 @@ def process_document_sync(
     Wrapper for process_document used by app.py during startup re-indexing.
     """
     return process_document(file_path, filename, file_type, chunk_size, chunk_overlap)
+def find_duplicate(text_hash: str) -> Dict[str, Any] | None:
+    """Return the already uploaded document with the same text, if any."""
+    for meta in documents_metadata.values():
+        if meta.get("text_hash") == text_hash:
+            return meta
+    return None
 # ------------------------------------------------------------------
 # Routes
 # ------------------------------------------------------------------
@@ -187,7 +193,21 @@ async def upload_document(
     original_path.write_bytes(content)
 
     file_type = ext[1:] # remove the dot
-    result = process_document(str(original_path), file.filename, file_type, chunk_size, chunk_overlap)
+    try:
+        result = process_document(str(original_path), file.filename, file_type, chunk_size, chunk_overlap)
+    except Exception:
+        shutil.rmtree(doc_folder, ignore_errors=True)
+        raise
+
+    # Guardrail: same extracted text = same document, whatever the file is called.
+    existing = find_duplicate(result["text_hash"])
+    if existing:
+        shutil.rmtree(doc_folder, ignore_errors=True)
+        raise HTTPException(409, {
+            "message": f"Already uploaded as '{existing['filename']}'",
+            "document_id": existing["document_id"],
+            "filename": existing["filename"],
+        })
 
     doc_meta = {
         "document_id": doc_id,
