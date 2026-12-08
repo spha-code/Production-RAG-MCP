@@ -1,6 +1,7 @@
 # tests/test_app.py
 import io
 
+import json
 from fastapi.testclient import TestClient
 
 from backend import reranker
@@ -388,3 +389,33 @@ def test_source_hit_counts_expected_documents_found():
     assert source_hit(["a.pdf", "c.pdf"], ["a.pdf", "a.pdf"]) == 0.5
     assert source_hit(["a.pdf"], []) == 0.0
     assert source_hit(None, ["a.pdf"]) is None
+
+
+def test_search_hits_carry_their_section(client, mock_llm):
+    text = ("# Dosage\n" + "Adults take 10 mg of rosuvastatin once daily. " * 10 +
+            "\n# Storage\n" + "Keep the tablets at room temperature, away from moisture. " * 10)
+    _upload_text(client, "crestor.md", text)
+    hit = client.post("/search", json={"query": "how should the tablets be stored", "k": 1}).json()[0]
+
+    assert hit["section"] == "Storage"
+    assert hit["chunk"].startswith("[crestor | Storage]")
+
+
+def test_restart_reindex_keeps_the_real_filename(tmp_path, monkeypatch, mock_llm):
+    """Startup re-indexing must label chunks with the uploaded name, not 'original.txt'."""
+    monkeypatch.chdir(tmp_path)
+    documents_metadata.clear()
+    thread_store.clear()
+    with TestClient(app) as first:
+        _upload_text(first, "label.txt", "Atorvastatin dose is 10 to 80 mg once daily.")
+
+    # Simulate an index built by an older chunker: forces a re-index on startup.
+    meta_file = next((tmp_path / "documents").glob("*/meta.json"))
+    meta = json.loads(meta_file.read_text())
+    meta.pop("chunker_version")
+    meta_file.write_text(json.dumps(meta))
+
+    with TestClient(app) as second:
+        hits = second.post("/search", json={"query": "atorvastatin dose", "k": 1}).json()
+    assert hits[0]["file"] == "label.txt"
+    assert json.loads(meta_file.read_text())["chunker_version"] >= 2

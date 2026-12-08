@@ -15,6 +15,7 @@ from collections import defaultdict
 # Module-style imports for Docker compatibility
 from backend.gemini_llm import ask_llm, retrieval_mode, select_chunks
 from backend import reranker, semantic_cache
+from backend.chunking import CHUNKER_VERSION
 from backend.routes.upload import process_document_sync, documents_metadata
 
 thread_store = defaultdict(list)   # thread_id -> list[dict]
@@ -84,6 +85,9 @@ class Source(BaseModel):
     chunk: str
     distance: float | None = None  # vector-search distance (lower = closer)
     score: float | None = None     # cross-encoder relevance (higher = better)
+    section: str = ""              # heading of the section the chunk is in
+    page_start: int | None = None  # PDF pages the chunk spans (1-based)
+    page_end: int | None = None
 
 class ChatResponse(BaseModel):
     answer: str
@@ -101,8 +105,17 @@ class SearchHit(BaseModel):
     chunk: str
     distance: float | None = None
     score: float | None = None
+    section: str = ""
+    page_start: int | None = None
+    page_end: int | None = None
 
 # ---------- retrieval ----------
+def location(meta: dict) -> dict:
+    """Section and pages of a chunk, from its Chroma metadata."""
+    return {"section": str(meta.get("section") or ""),
+            "page_start": meta.get("page_start"), "page_end": meta.get("page_end")}
+
+
 def retrieve(query: str, k: int, emb: list[list[float]] | None = None) -> list[dict]:
     """Two-stage retrieval shared by /chat and /search.
 
@@ -200,12 +213,6 @@ async def lifespan(app: FastAPI):
                 if not original_file: continue
 
                 file_type = original_file.suffix[1:]
-                result = process_document_sync(
-                    str(original_file), original_file.name, file_type,
-                    chunk_size=1000, chunk_overlap=200
-                )
-                if not result or not result["chunks"]: continue
-
                 meta_file = doc_folder / "meta.json"
                 meta = json.loads(meta_file.read_text()) if meta_file.exists() else {
                     "document_id": doc_folder.name,
@@ -213,12 +220,20 @@ async def lifespan(app: FastAPI):
                     "file_type": file_type,
                     "original_path": str(original_file),
                 }
+                # The stored file is "original.pdf"; chunks must carry the real name.
+                filename = meta.get("filename") or original_file.name
+                result = process_document_sync(
+                    str(original_file), filename, file_type,
+                    chunk_size=1000, chunk_overlap=200
+                )
+                if not result or not result["chunks"]: continue
 
                 # Same text as last time and its chunks are still indexed?
                 # Then leave the document (and the answer cache) alone.
                 stored = app.state.collection.get(where={"doc_id": doc_folder.name}, limit=1)
                 same_text = meta.get("text_hash") == result["text_hash"]
-                if same_text and stored["ids"]:
+                same_chunker = meta.get("chunker_version") == CHUNKER_VERSION
+                if same_text and same_chunker and stored["ids"]:
                     documents_metadata[doc_folder.name] = meta
                     continue
 
@@ -235,9 +250,11 @@ async def lifespan(app: FastAPI):
                     documents=result["chunks"],
                     embeddings=embs,
                     ids=ids,
-                    metadatas=[{"doc_id": doc_folder.name, "file": original_file.name}] * len(ids)
+                    metadatas=[{"doc_id": doc_folder.name, "file": filename, **cm, "chunk_idx": i}
+                               for i, cm in enumerate(result["chunk_metas"])]
                 )
                 meta["text_hash"] = result["text_hash"]
+                meta["chunker_version"] = CHUNKER_VERSION
                 meta["total_chunks"] = len(result["chunks"])
                 meta_file.write_text(json.dumps(meta, indent=2))
                 documents_metadata[doc_folder.name] = meta
@@ -358,6 +375,7 @@ async def chat(req: ChatRequest):
                 chunk=h["chunk"][:300],
                 distance=round(float(h["distance"]), 4) if h["distance"] is not None else None,
                 score=None if h["score"] is None else round(h["score"], 3),
+                **location(h["meta"]),
             ))
 
         # Which documents does this answer rest on? Stored with the cache entry
@@ -413,6 +431,7 @@ async def search(req: SearchRequest):
             chunk=h["chunk"],
             distance=round(float(h["distance"]), 4) if h["distance"] is not None else None,
             score=None if h["score"] is None else round(h["score"], 3),
+            **location(h["meta"]),
         )
         for h in retrieve(req.query.strip(), k)
     ]

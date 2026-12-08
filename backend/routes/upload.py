@@ -16,6 +16,7 @@ from docx import Document
 import chardet
 
 from backend import semantic_cache
+from backend.chunking import CHUNKER_VERSION, chunk_document
 
 router = APIRouter(tags=["upload"])
 
@@ -33,12 +34,14 @@ def detect_file_encoding(file_path: str) -> str:
     with open(file_path, 'rb') as f:
         return chardet.detect(f.read())['encoding'] or 'utf-8'
 
-def extract_text_from_pdf(file_path: str) -> str:
+def extract_pages_from_pdf(file_path: str) -> List[str]:
     try:
-        reader = PdfReader(file_path)
-        return "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+        return [page.extract_text() or "" for page in PdfReader(file_path).pages]
     except Exception as e:
         raise HTTPException(400, f"PDF extraction failed: {e}")
+
+def extract_text_from_pdf(file_path: str) -> str:
+    return "\n".join(extract_pages_from_pdf(file_path)).strip()
 
 def extract_text_from_docx(file_path: str) -> str:
     try:
@@ -60,27 +63,6 @@ def extract_text_from_txt(file_path: str) -> str:
         return f.read()
 
 # ------------------------------------------------------------------
-# Chunking Logic
-# ------------------------------------------------------------------
-def chunk_text(text: str, chunk_size: int = 1000, chunk_overlap: int = 200) -> List[str]:
-    if not text:
-        return []
-    chunks, start = [], 0
-    while start < len(text):
-        end = start + chunk_size
-        if end < len(text):
-            for sep in ('. ', '! ', '? '):
-                pos = text.rfind(sep, end - 100, end)
-                if pos != -1:
-                    end = pos + 2
-                    break
-        chunk = text[start:end].strip()
-        if chunk:
-            chunks.append(chunk)
-        start = end - chunk_overlap
-    return chunks
-
-# ------------------------------------------------------------------
 # Core Processor
 # ------------------------------------------------------------------
 def extract_text(file_path: str, file_type: str) -> str:
@@ -100,11 +82,14 @@ def extract_text(file_path: str, file_type: str) -> str:
 
 def process_document(file_path: str, filename: str, file_type: str,
                      chunk_size: int = 1000, chunk_overlap: int = 200) -> Dict[str, Any]:
-    text = extract_text(file_path, file_type)
+    # PDFs keep their pages so each chunk knows where it came from.
+    pages = extract_pages_from_pdf(file_path) if file_type == "pdf" else [extract_text(file_path, file_type)]
+    text = "\n".join(pages).strip()
     if not text:
         raise HTTPException(400, "No text extracted from file")
-        
-    chunks = chunk_text(text, chunk_size, chunk_overlap)
+
+    pieces = chunk_document(pages, Path(filename).stem, chunk_size, chunk_overlap)
+    chunks = [c["text"] for c in pieces]
     return {
         "document_id": str(uuid.uuid4()),
         "filename": filename,
@@ -112,13 +97,21 @@ def process_document(file_path: str, filename: str, file_type: str,
         "text_hash": hashlib.md5(text.encode()).hexdigest(),
         "total_chars": len(text),
         "total_chunks": len(chunks),
-        "chunks": chunks
+        "chunks": chunks,
+        "chunk_metas": [chunk_metadata(c) for c in pieces],
+        "chunker_version": CHUNKER_VERSION,
     }
+
+
+def chunk_metadata(piece: Dict[str, Any]) -> Dict[str, Any]:
+    """Per-chunk Chroma metadata (Chroma rejects None values, so they are left out)."""
+    return {k: piece[k] for k in ("section", "page_start", "page_end") if piece.get(k) not in (None, "")}
 
 # ------------------------------------------------------------------
 # ChromaDB Storage Helpers
 # ------------------------------------------------------------------
-def store_document_chunks(fastapi_app, document_id: str, chunks: List[str], metadata: Dict[str, Any]):
+def store_document_chunks(fastapi_app, document_id: str, chunks: List[str], metadata: Dict[str, Any],
+                          chunk_metas: List[Dict[str, Any]] | None = None):
     """
     Background task to embed and store chunks.
     `fastapi_app` is the running app (request.app), passed in by the route.
@@ -140,7 +133,8 @@ def store_document_chunks(fastapi_app, document_id: str, chunks: List[str], meta
         documents=chunks,
         embeddings=embs,
         ids=ids,
-        metadatas=[{**flat_metadata, "chunk_idx": i} for i in range(len(chunks))]
+        metadatas=[{**flat_metadata, **(chunk_metas[i] if chunk_metas else {}), "chunk_idx": i}
+                   for i in range(len(chunks))]
     )
 
     # 3. Existing cached answers stay valid: the new document is additional
@@ -218,6 +212,7 @@ async def upload_document(
         "original_path": str(original_path),
         "total_chunks": result["total_chunks"],
         "text_hash": result["text_hash"],
+        "chunker_version": result["chunker_version"],
         "custom_metadata": json.loads(metadata) if metadata else {}
     }
     
@@ -225,7 +220,8 @@ async def upload_document(
     (doc_folder / "meta.json").write_text(json.dumps(doc_meta, indent=2))
 
     # Trigger indexing in the background
-    background_tasks.add_task(store_document_chunks, request.app, doc_id, result["chunks"], doc_meta)
+    background_tasks.add_task(store_document_chunks, request.app, doc_id, result["chunks"], doc_meta,
+                              result["chunk_metas"])
 
     return {
         "status": "success",
