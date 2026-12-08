@@ -25,7 +25,7 @@ from ragas.metrics.collections import (
 )
 
 HERE = Path(__file__).parent
-METRICS = ["faithfulness", "answer_relevancy", "context_precision", "context_recall"]
+METRICS = ["faithfulness", "answer_relevancy", "context_precision", "context_recall", "source_hit"]
 
 
 # ------------------------------------------------------------
@@ -52,7 +52,16 @@ def ask_app(backend: str, question: str, k: int) -> dict:
         full = next((h["chunk"] for h in hits if h["chunk"].startswith(s["chunk"])), None)
         contexts.append(full or s["chunk"])
 
-    return {"answer": chat["answer"], "mode": chat.get("mode"), "contexts": contexts}
+    files = [s.get("file") for s in chat.get("sources", [])]
+    return {"answer": chat["answer"], "mode": chat.get("mode"), "contexts": contexts, "files": files}
+
+
+def source_hit(expected: list[str] | None, retrieved: list[str]) -> float | None:
+    """Share of the expected documents that appear among the retrieved chunks.
+    No LLM: a plain check of file names. None when the question lists no sources."""
+    if not expected:
+        return None
+    return round(sum(f in retrieved for f in expected) / len(expected), 3)
 
 
 # ------------------------------------------------------------
@@ -81,7 +90,9 @@ async def score(sample: dict, metrics: dict, gate: asyncio.Semaphore) -> dict:
                 print(f"   ⚠️ {name} failed: {str(e)[:120]}")
                 return name, None
 
-    return dict(await asyncio.gather(*(run(n, j) for n, j in jobs.items())))
+    scores = dict(await asyncio.gather(*(run(n, j) for n, j in jobs.items())))
+    scores["source_hit"] = source_hit(sample.get("sources"), sample.get("files", []))
+    return scores
 
 
 # ------------------------------------------------------------
@@ -95,7 +106,7 @@ def average(rows: list[dict], metric: str) -> float | None:
 
 def print_table(rows: list[dict]) -> None:
     short = {"faithfulness": "faith", "answer_relevancy": "relev",
-             "context_precision": "c.prec", "context_recall": "c.rec"}
+             "context_precision": "c.prec", "context_recall": "c.rec", "source_hit": "src"}
     print("\n" + f"{'#':>2}  {'mode':<8}" + "".join(f"{short[m]:>8}" for m in METRICS) + "  question")
     for i, r in enumerate(rows, 1):
         cells = "".join(
@@ -138,6 +149,8 @@ async def main() -> None:
         "context_recall": ContextRecall(llm=llm),
     }
     gate = asyncio.Semaphore(args.parallel)
+    rerank = requests.get(f"{args.backend}/health", timeout=10).json().get("rerank")
+    print(f"Backend rerank: {rerank}")
 
     started = time.time()
     rows = []
@@ -158,7 +171,7 @@ async def main() -> None:
     out = out_dir / f"{name}.json"
     out.write_text(json.dumps({
         "run": {"date": datetime.now().isoformat(timespec="seconds"), "label": args.label,
-                "judge": args.judge_model, "k": args.k, "minutes": minutes},
+                "judge": args.judge_model, "k": args.k, "rerank": rerank, "minutes": minutes},
         "averages": {m: average(rows, m) for m in METRICS},
         "samples": rows,
     }, indent=2, ensure_ascii=False), encoding="utf-8")

@@ -119,6 +119,7 @@ The tests check that the code works; the evaluation checks how *good* the answer
 | `answer_relevancy` | Does the answer address the question? |
 | `context_precision` | Were the retrieved chunks relevant, with the useful ones first? |
 | `context_recall` | Did retrieval find everything the reference answer needs? |
+| `source_hit` | Share of the question's expected `sources` (PDF names) found among the retrieved chunks. No LLM: a plain file-name check. |
 
 `eval/testset.json` holds questions about the 2026 cholesterol guideline and the documents in `test_docs/eval-corpus/` (statin labels, WHO and CDC hypertension guidance, DASH, two ML papers), each with a reference answer and, for the corpus questions, the `sources` that contain it. Some questions need two documents or must pick the right one among similar ones (Crestor vs. Lipitor). There are also off-topic questions (no reference) that should be answered in `general` mode.
 
@@ -132,6 +133,15 @@ The judge is a local model behind any OpenAI-compatible server, by default Qwen4
 uv run python -m eval.run_eval                  # all questions
 uv run python -m eval.run_eval --limit 2        # quick check
 uv run python -m eval.run_eval --label rerank   # name the run
+```
+
+To compare with and without the reranker on the same code and documents, switch it off with `RERANK_ENABLED=false` (then retrieval is plain vector search with the old 0.60 distance cutoff). `/health` shows which mode is on, and the result file records it:
+
+```powershell
+$env:RERANK_ENABLED = "false"; docker compose up -d   # baseline
+uv run python -m eval.run_eval --label baseline
+$env:RERANK_ENABLED = "true"; docker compose up -d    # reranker on
+uv run python -m eval.run_eval --label rerank
 ```
 
 Answers come from the real app (Gemini, cache bypassed with `use_cache: false`). Results print as a table and are saved to `eval/results/<date>_<label>.json`, so a change such as reranking can be compared with the baseline. Scores come from an LLM judge: compare runs with each other rather than reading them as absolute truth.

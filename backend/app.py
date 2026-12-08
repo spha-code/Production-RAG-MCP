@@ -1,3 +1,4 @@
+import os
 import time
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
@@ -23,6 +24,15 @@ thread_store = defaultdict(list)   # thread_id -> list[dict]
 # score at least RERANK_MIN_SCORE. Vector search always returns *something*;
 # the score cutoff is what keeps unrelated excerpts away from Gemini.
 RETRIEVAL_CANDIDATES = 20
+
+# Rerank switch, for A/B evaluation. RERANK_ENABLED=false gives the old
+# one-stage retrieval: the k closest chunks with cosine distance <= 0.60, no
+# cross-encoder (score is None). Read on every request, so tests can flip it.
+RETRIEVAL_MAX_DISTANCE = 0.60
+
+
+def rerank_enabled() -> bool:
+    return os.getenv("RERANK_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 
 # Questions about the collection itself ("which documents do you have?") are
 # answered from the document list, not from RAG: the chunks can't know which
@@ -113,6 +123,13 @@ def retrieve(query: str, k: int, emb: list[list[float]] | None = None) -> list[d
     chunks = res["documents"][0] if res.get("documents") else []
     metas = res["metadatas"][0] if res.get("metadatas") else []
     distances = res["distances"][0] if res.get("distances") else []
+
+    if not rerank_enabled():
+        return [
+            {"chunk": chunks[i], "meta": metas[i] or {}, "distance": distances[i], "score": None}
+            for i in range(len(chunks))
+            if distances[i] is not None and distances[i] <= RETRIEVAL_MAX_DISTANCE
+        ][:k]
 
     return [
         {"chunk": chunks[i], "meta": metas[i] or {}, "distance": distances[i], "score": score}
@@ -340,7 +357,7 @@ async def chat(req: ChatRequest):
                 file=str(h["meta"].get("file", "")),
                 chunk=h["chunk"][:300],
                 distance=round(float(h["distance"]), 4) if h["distance"] is not None else None,
-                score=round(h["score"], 3),
+                score=None if h["score"] is None else round(h["score"], 3),
             ))
 
         # Which documents does this answer rest on? Stored with the cache entry
@@ -395,7 +412,7 @@ async def search(req: SearchRequest):
             file=str(h["meta"].get("file") or h["meta"].get("filename") or ""),
             chunk=h["chunk"],
             distance=round(float(h["distance"]), 4) if h["distance"] is not None else None,
-            score=round(h["score"], 3),
+            score=None if h["score"] is None else round(h["score"], 3),
         )
         for h in retrieve(req.query.strip(), k)
     ]
@@ -404,6 +421,7 @@ async def search(req: SearchRequest):
 async def health_check():
     return {
         "status": "healthy",
+        "rerank": rerank_enabled(),
         "chroma_count": app.state.collection.count() if hasattr(app.state, 'collection') else 0,
         "uptime": time.time() - app.state.start_time if hasattr(app.state, 'start_time') else 0
     }

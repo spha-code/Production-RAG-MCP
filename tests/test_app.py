@@ -365,3 +365,26 @@ def test_rerank_keeps_best_k_above_cutoff():
     picked = reranker.rerank(FakeModel(), "q", ["a", "b", "c", "d"], top_k=3, min_score=2.0)
     assert [i for i, _ in picked] == [1, 3]
     assert reranker.rerank(FakeModel(), "q", [], top_k=3) == []
+
+
+def test_rerank_can_be_switched_off(client, mock_llm, monkeypatch):
+    """RERANK_ENABLED=false gives plain vector search, for A/B evaluation."""
+    _upload_text(client, "label.txt", "Adults should take 200 to 400 mg of ibuprofen every 4 to 6 hours.")
+    monkeypatch.setenv("RERANK_ENABLED", "false")
+
+    assert client.get("/health").json()["rerank"] is False
+    hits = client.post("/search", json={"query": "ibuprofen dose for adults", "k": 3}).json()
+    assert hits and all(h["score"] is None for h in hits)
+    assert client.post("/search", json={"query": "capital of Japan", "k": 3}).json() == []
+
+    monkeypatch.setenv("RERANK_ENABLED", "true")
+    assert client.get("/health").json()["rerank"] is True
+    assert client.post("/search", json={"query": "ibuprofen dose for adults", "k": 3}).json()[0]["score"] is not None
+
+
+def test_source_hit_counts_expected_documents_found():
+    from eval.run_eval import source_hit
+    assert source_hit(["a.pdf"], ["a.pdf", "b.pdf"]) == 1.0
+    assert source_hit(["a.pdf", "c.pdf"], ["a.pdf", "a.pdf"]) == 0.5
+    assert source_hit(["a.pdf"], []) == 0.0
+    assert source_hit(None, ["a.pdf"]) is None
