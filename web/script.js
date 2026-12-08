@@ -94,6 +94,14 @@ async function uploadSingleFile(file, index) {
         formData.append('file', file);
 
         const res = await fetch(`${API_BASE}/upload/`, { method: 'POST', body: formData });
+        if (res.status === 409) {
+            const data = await res.json();
+            if (statusEl) {
+                statusEl.className = 'file-status status-error';
+                statusEl.textContent = data.detail?.message || 'Already uploaded';
+            }
+            return;
+        }
         if (!res.ok) throw new Error('Upload failed');
 
         if (statusEl) {

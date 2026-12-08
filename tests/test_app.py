@@ -313,6 +313,20 @@ def _upload_text(client, name: str, text: str):
     )
 
 
+def test_duplicate_upload_with_another_name_is_rejected(client):
+    text = "Statins lower LDL cholesterol. Atorvastatin is taken once a day."
+    first = _upload_text(client, "label.txt", text)
+    docs_before = client.get("/upload/documents").json()["total_documents"]
+
+    second = _upload_text(client, "label-copy.txt", text)
+
+    assert second.status_code == 409
+    detail = second.json()["detail"]
+    assert detail["filename"] == "label.txt"
+    assert detail["document_id"] == first.json()["document_id"]
+    assert client.get("/upload/documents").json()["total_documents"] == docs_before
+
+
 def test_reranker_puts_the_answering_chunk_first(client, mock_llm):
     """Vector search may rank a chunk that only shares words higher; the
     cross-encoder reads question and chunk together and picks the real answer."""
