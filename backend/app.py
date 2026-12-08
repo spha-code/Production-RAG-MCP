@@ -13,7 +13,7 @@ import re
 from collections import defaultdict
 
 # Module-style imports for Docker compatibility
-from backend.gemini_llm import ask_llm, retrieval_mode, select_chunks
+from backend.gemini_llm import ask_llm, llm_provider, retrieval_mode, select_chunks
 from backend import reranker, semantic_cache
 from backend.chunking import CHUNKER_VERSION
 from backend.hybrid import keyword_index, rrf_merge
@@ -462,6 +462,7 @@ async def health_check():
         "status": "healthy",
         "rerank": rerank_enabled(),
         "hybrid": rerank_enabled() and hybrid_enabled(),
+        "llm_provider": llm_provider(),
         "chroma_count": app.state.collection.count() if hasattr(app.state, 'collection') else 0,
         "uptime": time.time() - app.state.start_time if hasattr(app.state, 'start_time') else 0
     }

@@ -2,12 +2,18 @@ services:
   backend:
     build: .
     container_name: rag-backend
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # reach llama-server on the host
     env_file:
       - .env
     environment:
       # A/B evaluation: RERANK_ENABLED=false docker compose up -d
       RERANK_ENABLED: ${RERANK_ENABLED:-true}
       HYBRID_ENABLED: ${HYBRID_ENABLED:-true}
+      # Answers: "gemini" (needs GEMINI_API_KEY) or "local" (llama-server on the host)
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LOCAL_LLM_URL: ${LOCAL_LLM_URL:-http://host.docker.internal:8081/v1}
+      LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-qwen4}
     ports:
       # Localhost only: API docs at http://127.0.0.1:8000/docs
       - "127.0.0.1:8000:8000"
