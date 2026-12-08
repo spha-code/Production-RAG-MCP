@@ -37,8 +37,8 @@
                     <div class="upload-subtext">Supports: PDF, DOCX, TXT, MD, CSV</div>
 
                     <div class="upload-controls">
-                        <button class="btn btn-primary" onclick="selectFiles(event)">Choose Files</button>
-                        <button class="btn btn-secondary" onclick="selectFolder(event)">Choose Folder</button>
+                        <button class="btn btn-primary" data-action="selectFiles">Choose Files</button>
+                        <button class="btn btn-secondary" data-action="selectFolder">Choose Folder</button>
                     </div>
                 </div>
 
@@ -49,9 +49,9 @@
 
                 <!-- Quick Actions -->
                 <div class="quick-actions">
-                    <button class="quick-btn" onclick="clearUploadQueue()">Clear Queue</button>
-                    <button class="quick-btn" onclick="uploadTestDocument()">Upload Test File</button>
-                    <button class="quick-btn" onclick="checkUploadStatus()">Check Status</button>
+                    <button class="quick-btn" data-action="clearUploadQueue">Clear Queue</button>
+                    <button class="quick-btn" data-action="uploadTestDocument">Upload Test File</button>
+                    <button class="quick-btn" data-action="checkUploadStatus">Check Status</button>
                 </div>
             </div>
 
@@ -94,18 +94,18 @@
 
                     <div class="chat-input-container">
                         <input type="text" class="chat-input" id="chatInput"
-                            placeholder="Ask anything... (Press Enter to send)" onkeypress="handleKeyPress(event)">
-                        <button class="btn btn-primary" onclick="sendMessage()" id="sendButton">Send</button>
+                            placeholder="Ask anything... (Press Enter to send)">
+                        <button class="btn btn-primary" id="sendButton">Send</button>
                     </div>
 
                     <!-- Quick Questions -->
                     <div class="quick-actions">
-                        <button class="quick-btn" onclick="quickQuestion('hello')">Say Hello</button>
-                        <button class="quick-btn" onclick="quickQuestion('what documents do you have?')">List
+                        <button class="quick-btn" data-action="quickQuestion" data-arg="hello">Say Hello</button>
+                        <button class="quick-btn" data-action="quickQuestion" data-arg="what documents do you have?">List
                             Docs</button>
-                        <button class="quick-btn" onclick="quickQuestion('write fibonacci in python')">Code
+                        <button class="quick-btn" data-action="quickQuestion" data-arg="write fibonacci in python">Code
                             Example</button>
-                        <button class="quick-btn" onclick="quickQuestion('explain quantum computing')">Explain
+                        <button class="quick-btn" data-action="quickQuestion" data-arg="explain quantum computing">Explain
                             Topic</button>
                     </div>
                 </div>
@@ -146,10 +146,10 @@
         <div class="doc-management" style="margin-top: 20px;">
             <h2 class="section-title">⚙️ System Panel</h2>
             <div style="display: flex; gap: 10px; margin-bottom: 15px; flex-wrap: wrap;">
-                <button class="btn btn-secondary" onclick="healthCheck()">Health Check</button>
-                <button class="btn btn-secondary" onclick="clearChat()">Clear Chat</button>
-                <button class="btn btn-secondary" onclick="exportConversation()">Export Chat</button>
-                <button class="btn btn-secondary" onclick="toggleDebug()">Toggle Debug</button>
+                <button class="btn btn-secondary" data-action="healthCheck">Health Check</button>
+                <button class="btn btn-secondary" data-action="clearChat">Clear Chat</button>
+                <button class="btn btn-secondary" data-action="exportConversation">Export Chat</button>
+                <button class="btn btn-secondary" data-action="toggleDebug">Toggle Debug</button>
             </div>
             <div id="systemOutput"
                 style="background: #f8f9fa; padding: 15px; border-radius: 8px; font-family: monospace; font-size: 12px; max-height: 200px; overflow-y: auto; display: none;">

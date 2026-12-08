@@ -16,6 +16,9 @@ from docx import Document
 import chardet
 
 from backend import semantic_cache
+from backend import security
+from fastapi import Depends
+from fastapi.concurrency import run_in_threadpool
 from backend.chunking import CHUNKER_VERSION, chunk_document
 from backend.hybrid import keyword_index
 
@@ -164,7 +167,7 @@ def find_duplicate(text_hash: str) -> Dict[str, Any] | None:
 # ------------------------------------------------------------------
 # Routes
 # ------------------------------------------------------------------
-@router.post("/")
+@router.post("/", dependencies=[Depends(security.limit_upload)])
 async def upload_document(
     request: Request,
     background_tasks: BackgroundTasks,
@@ -180,17 +183,33 @@ async def upload_document(
     if ext not in SUPPORTED_EXTENSIONS:
         raise HTTPException(400, f"Unsupported extension. Allowed: {SUPPORTED_EXTENSIONS}")
 
+    # Custom metadata: a flat JSON object of short strings, numbers or booleans.
+    try:
+        custom = json.loads(metadata) if metadata else {}
+    except json.JSONDecodeError:
+        raise HTTPException(400, "metadata must be valid JSON")
+    if not isinstance(custom, dict) or len(custom) > 20 or not all(
+            isinstance(k, str) and len(k) <= 64 and isinstance(v, (str, int, float, bool))
+            and len(str(v)) <= 500 for k, v in custom.items()):
+        raise HTTPException(400, "metadata must be a flat JSON object (max 20 keys, short values)")
+
     doc_id = str(uuid.uuid4())
     doc_folder = Path(DOCUMENTS_DIR) / doc_id
     doc_folder.mkdir(parents=True, exist_ok=True)
     original_path = doc_folder / f"original{ext}"
 
-    content = await file.read()
+    content = await file.read(security.max_upload_bytes() + 1)
+    if len(content) > security.max_upload_bytes():
+        shutil.rmtree(doc_folder, ignore_errors=True)
+        raise HTTPException(413, f"File too large: at most {security.max_upload_bytes() // (1024 * 1024)} MB")
     original_path.write_bytes(content)
 
     file_type = ext[1:] # remove the dot
     try:
-        result = process_document(str(original_path), file.filename, file_type, chunk_size, chunk_overlap)
+        # PDF parsing is slow and blocking: run it in a worker thread so other
+        # requests (chat, health) keep being served meanwhile.
+        result = await run_in_threadpool(process_document, str(original_path), file.filename,
+                                         file_type, chunk_size, chunk_overlap)
     except Exception:
         shutil.rmtree(doc_folder, ignore_errors=True)
         raise
@@ -215,7 +234,7 @@ async def upload_document(
         "total_chunks": result["total_chunks"],
         "text_hash": result["text_hash"],
         "chunker_version": result["chunker_version"],
-        "custom_metadata": json.loads(metadata) if metadata else {}
+        "custom_metadata": custom
     }
     
     documents_metadata[doc_id] = doc_meta
@@ -273,7 +292,7 @@ def get_document_text(document_id: str):
         "text": text,
     }
 
-@router.delete("/documents/{document_id}")
+@router.delete("/documents/{document_id}", dependencies=[Depends(security.require_admin_if_configured)])
 def delete_document(document_id: str, request: Request):
     if document_id not in documents_metadata:
         raise HTTPException(404, "Document not found")

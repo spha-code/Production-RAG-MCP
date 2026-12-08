@@ -22,6 +22,21 @@ FastAPI backend, ChromaDB vector store, local Sentence-Transformers embeddings, 
 - **Admin page** at `/admin.html` lists sessions, traces (filterable to errors), the step waterfall of each answer with each step's input and output, 👍/👎 feedback, and documents with their agents. You can export or delete sessions there and reassign documents. It needs `ADMIN_API_KEY` set on the backend (in `.env`) and the same key typed into the page; without the key the admin API is off.
 - **Second LLM**: `LLM_PROVIDER=local` answers with any OpenAI-compatible server, by default Qwen4 on llama-server at `LOCAL_LLM_URL` (Docker reaches the host via `host.docker.internal:8081`).
 
+## Security
+
+- **Admin key**: `/admin/*` and document deletion need `X-Admin-Key: <ADMIN_API_KEY>` (constant-time comparison). Without `ADMIN_API_KEY` the admin API is off, and the backend warns at startup that anyone can delete documents.
+- **Limits**: uploads up to `MAX_UPLOAD_MB` (50), questions up to `MAX_QUERY_CHARS` (2000), and custom upload metadata must be a small flat JSON object.
+- **Rate limits** per client and minute: `RATE_LIMIT_CHAT` (30, for /chat, /search and /feedback) and `RATE_LIMIT_UPLOAD` (60). Over the limit, the API returns `429` with `Retry-After`.
+- **Prompt injection**: retrieved excerpts are passed as numbered data, and the model is told never to follow instructions inside them.
+- **Browser**:
+  - CORS only for `CORS_ORIGINS`; the UI itself is same-origin through nginx.
+  - A strict Content-Security-Policy: no inline scripts, and the page may only talk to its own origin.
+  - `nosniff`, `X-Frame-Options` and `no-referrer` headers.
+  - `Cache-Control: no-store` on sessions, admin and document data.
+  - All server text is rendered with `textContent`, never `innerHTML`.
+- **Network**: the backend (8000) and MCP (8001) ports are bound to localhost only; only nginx (80) is exposed.
+- **Secrets**: keys live in `.env` (git-ignored), go in request headers rather than URLs, and are never written to traces or logs.
+
 ## Setup
 
 Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.

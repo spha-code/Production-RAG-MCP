@@ -14,7 +14,23 @@ document.addEventListener('DOMContentLoaded', () => {
     setupEventListeners();
     checkBackendConnection();
     loadAgents();
+    // Buttons declare data-action="functionName" (and data-arg) instead of inline
+    // onclick, so the Content-Security-Policy can forbid inline scripts.
+    document.addEventListener('click', (e) => {
+        const target = e.target.closest('[data-action]');
+        if (!target) return;
+        const fn = ACTIONS[target.dataset.action];
+        if (fn) fn(target.dataset.arg !== undefined ? target.dataset.arg : e);
+    });
 });
+
+const ACTIONS = {
+    checkUploadStatus: () => checkUploadStatus(), clearChat: () => clearChat(),
+    clearUploadQueue: () => clearUploadQueue(), exportConversation: () => exportConversation(),
+    healthCheck: () => healthCheck(), quickQuestion: (q) => quickQuestion(q),
+    selectFiles: (e) => selectFiles(e), selectFolder: (e) => selectFolder(e),
+    toggleDebug: () => toggleDebug(), uploadTestDocument: () => uploadTestDocument(),
+};
 
 // ========== AGENTS ==========
 async function loadAgents() {
@@ -120,7 +136,15 @@ async function uploadSingleFile(file, index) {
             }
             return;
         }
-        if (!res.ok) throw new Error('Upload failed');
+        if (!res.ok) {
+            let detail = 'Upload failed';
+            try { detail = (await res.json()).detail || detail; } catch (e) { /* not json */ }
+            if (statusEl) {
+                statusEl.className = 'file-status status-error';
+                statusEl.textContent = typeof detail === 'string' ? detail : 'Upload failed';
+            }
+            return;
+        }
 
         if (statusEl) {
             statusEl.className = 'file-status status-success';
@@ -165,7 +189,8 @@ async function sendMessage() {
         });
 
         if (res.status === 429) {
-            addChatMessage("⚠️ API Limit reached. Please wait 60 seconds.", 'bot', 'system');
+            const wait = res.headers.get('Retry-After') || '60';
+            addChatMessage(`⚠️ Too many requests. Please wait ${wait} seconds.`, 'bot', 'system');
             return;
         }
 
@@ -401,14 +426,22 @@ function renderDocumentList(docs, container) {
 async function deleteDocument(documentId) {
     if (!documentId || !confirm('Delete this document and its indexed chunks?')) return;
     try {
-        const res = await fetch(`${API_BASE}/upload/documents/${encodeURIComponent(documentId)}`, {
-            method: 'DELETE'
+        const del = (key) => fetch(`${API_BASE}/upload/documents/${encodeURIComponent(documentId)}`, {
+            method: 'DELETE', headers: key ? { 'X-Admin-Key': key } : {}
         });
+        let res = await del(sessionStorage.getItem('adminKey'));
+        if (res.status === 401) {
+            // Deleting needs the admin key once ADMIN_API_KEY is set on the backend.
+            const key = prompt('Admin key needed to delete documents:');
+            if (!key) return;
+            res = await del(key);
+            if (res.ok) sessionStorage.setItem('adminKey', key);
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         await loadDocumentLibrary();
     } catch (e) {
         console.error("Delete failed", e);
-        alert('Could not delete the document. Check the backend logs.');
+        alert(`Could not delete the document (${e.message}).`);
     }
 }
 
@@ -448,12 +481,49 @@ function setupDragAndDrop() {
         zone.classList.remove('dragover');
         handleFiles(e.dataTransfer.files);
     });
-    zone.addEventListener('click', () => document.getElementById('fileInput').click());
+    zone.addEventListener('click', (e) => {
+        if (e.target.closest('button')) return;   // the buttons inside handle themselves
+        document.getElementById('fileInput').click();
+    });
 }
 
 function setupFileInputs() {
-    const input = document.getElementById('fileInput');
-    if (input) input.addEventListener('change', (e) => handleFiles(e.target.files));
+    ['fileInput', 'folderInput'].forEach(id => {
+        const input = document.getElementById(id);
+        if (input) input.addEventListener('change', (e) => { handleFiles(e.target.files); e.target.value = ''; });
+    });
+}
+
+// ========== UPLOAD BUTTONS ==========
+function selectFiles(e) { e?.stopPropagation?.(); document.getElementById('fileInput')?.click(); }
+function selectFolder(e) { e?.stopPropagation?.(); document.getElementById('folderInput')?.click(); }
+
+function clearUploadQueue() {
+    uploadQueue = [];
+    displayFileList();
+    showSystemOutput('Upload queue cleared.');
+}
+
+function uploadTestDocument() {
+    const text = 'Test document. Ibuprofen typical adult dose is 200-400 mg every 4 to 6 hours.';
+    handleFiles([new File([text], `test-${Date.now()}.txt`, { type: 'text/plain' })]);
+}
+
+async function checkUploadStatus() {
+    await loadDocumentLibrary();
+    try {
+        const data = await (await fetch(`${API_BASE}/upload/documents`)).json();
+        showSystemOutput(`${data.total_documents} document(s) indexed.`);
+    } catch (e) {
+        showSystemOutput('Could not reach the backend.');
+    }
+}
+
+function quickQuestion(question) {
+    const input = document.getElementById('chatInput');
+    if (!input || input.disabled) return;
+    input.value = question;
+    sendMessage();
 }
 // ========== SYSTEM PANEL ==========
 function showSystemOutput(text) {

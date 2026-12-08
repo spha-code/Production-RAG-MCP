@@ -10,11 +10,28 @@ everything else is served from web/. Data goes to ./documents, ./chroma and
 from pathlib import Path
 
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException
+from starlette.responses import PlainTextResponse
 
 from backend.app import app as backend
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 static = StaticFiles(directory=WEB, html=True)
+
+# Same Content-Security-Policy as nginx in Docker, so problems show up here too.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+       "connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'")
+
+
+async def serve_static(scope, receive, send):
+    async def send_with_csp(message):
+        if message["type"] == "http.response.start":
+            message["headers"] = [*message.get("headers", []), (b"content-security-policy", CSP.encode())]
+        await send(message)
+    try:
+        await static(scope, receive, send_with_csp)
+    except HTTPException as e:                      # e.g. favicon.ico: a 404, not a 500
+        await PlainTextResponse(e.detail, status_code=e.status_code)(scope, receive, send)
 
 
 async def app(scope, receive, send):
@@ -25,4 +42,4 @@ async def app(scope, receive, send):
         inner = path[4:] or "/"
         scope = {**scope, "path": inner, "raw_path": inner.encode()}
         return await backend(scope, receive, send)
-    return await static(scope, receive, send)
+    return await serve_static(scope, receive, send)
