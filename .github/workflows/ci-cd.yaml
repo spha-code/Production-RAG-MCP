@@ -27,6 +27,18 @@ jobs:
       - name: Install project
         run: uv sync --frozen --extra cpu
 
+      # The embedding model and the cross-encoder (~180 MB) download once, then come from cache.
+      - name: Cache Hugging Face models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-models-minilm-ms-marco-v1
+
+      - name: Unit and API tests (pytest, LLM mocked)
+        env:
+          PYTHONUTF8: "1"
+        run: uv run pytest -q
+
       - name: Start FastAPI (port 8000)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

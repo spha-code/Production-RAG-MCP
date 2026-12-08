@@ -303,3 +303,105 @@ def ask_llm(
             return answer
 
     return answer
+
+
+# ============================================================
+# STREAMING (tokens as they are generated)
+# ============================================================
+def _sse_json(lines):
+    """Yield the JSON objects of a Server-Sent Events stream ("data: {...}" lines)."""
+    import json
+    for raw in lines:
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            yield json.loads(payload)
+        except ValueError:
+            continue
+
+
+def stream_gemini(system_prompt, question, model, max_tokens, rag, history=None):
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [
+            *[msg for turn in history or [] for msg in (
+                {"role": "user", "parts": [{"text": turn["user"]}]},
+                {"role": "model", "parts": [{"text": turn["bot"]}]},
+            )],
+            {"role": "user", "parts": [{"text": question}]},
+        ],
+        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.2 if rag else 0.7, "topP": 0.9},
+    }
+    with _session.post(f"{API_BASE}/{model}:streamGenerateContent?alt=sse", json=payload,
+                       timeout=60, stream=True) as r:
+        if r.status_code != 200:
+            last_call["error"] = f"API error {r.status_code}: {r.text[:120]}"
+            return
+        for event in _sse_json(r.iter_lines()):
+            for cand in event.get("candidates", [])[:1]:
+                for part in cand.get("content", {}).get("parts", []):
+                    if part.get("text"):
+                        yield part["text"]
+
+
+def stream_local(system_prompt, question, max_tokens, rag, history=None):
+    messages = [{"role": "system", "content": system_prompt}]
+    for turn in history or []:
+        messages += [{"role": "user", "content": turn["user"]}, {"role": "assistant", "content": turn["bot"]}]
+    messages.append({"role": "user", "content": question})
+    with requests.post(f"{LOCAL_LLM_URL}/chat/completions", timeout=180, stream=True, json={
+        "model": LOCAL_LLM_MODEL, "messages": messages, "max_tokens": max_tokens,
+        "temperature": 0.2 if rag else 0.7, "stream": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }) as r:
+        if r.status_code != 200:
+            last_call["error"] = f"Local LLM error {r.status_code}: {r.text[:120]}"
+            return
+        for event in _sse_json(r.iter_lines()):
+            piece = (event.get("choices") or [{}])[0].get("delta", {}).get("content")
+            if piece:
+                yield piece
+
+
+def stream_llm(
+    question: str, chunks: list[str] | None = None, files: list[str] | None = None,
+    history: list[dict] | None = None, instructions: str = "", labels: list[str] | None = None,
+):
+    """Like ask_llm, but yields the answer in pieces as the model writes it."""
+    if not question.strip():
+        yield "Please ask a question."
+        return
+    system_prompt, rag = build_prompt(question, chunks or [], files, instructions, labels)
+    max_out = choose_max_tokens(question) * (2 if rag else 1)
+    provider = llm_provider()
+    last_call.clear()
+    last_call.update(provider=provider, system_prompt=system_prompt, history_turns=len(history or []),
+                     streamed=True)
+    try:
+        if provider == "local":
+            last_call["model"] = LOCAL_LLM_MODEL
+            got = False
+            for piece in stream_local(system_prompt, question, max_out, rag, history):
+                got = True
+                yield piece
+            if not got:
+                yield f"❌ {last_call.get('error', 'Empty response from local LLM.')}"
+            return
+        if not GEMINI_API_KEY:
+            yield "LLM not configured (GEMINI_API_KEY missing)."
+            return
+        for model in MODELS:            # fall back to the next model if one yields nothing
+            last_call["model"] = model
+            got = False
+            for piece in stream_gemini(system_prompt, question, model, max_out, rag, history):
+                got = True
+                yield piece
+            if got:
+                return
+        yield f"❌ {last_call.get('error', 'Empty response from Gemini.')}"
+    except Exception as e:
+        yield f"❌ Request failed: {str(e)[:120]}"

@@ -1,5 +1,6 @@
 # tests/test_sessions_agents.py - sessions, traces, admin API, feedback, agents
 import io
+import json
 
 import pytest
 
@@ -148,3 +149,36 @@ def test_answers_cite_numbered_sources_with_pages(client, mock_llm):
     data = client.post("/chat", json={"query": "rosuvastatin dose renal impairment", "use_cache": False}).json()
     assert data["sources"][0]["n"] == 1
     assert mock_llm.call_args.kwargs["labels"][0].startswith("crestor-label.txt")
+
+
+# ---------- streaming ----------
+def _events(text):
+    out = []
+    for block in text.strip().split("\n\n"):
+        lines = dict(line.split(": ", 1) for line in block.splitlines())
+        out.append((lines["event"], json.loads(lines["data"])))
+    return out
+
+
+def test_chat_stream_sends_tokens_then_the_full_reply(client, mock_llm, admin_key):
+    corpus(client)
+    r = client.post("/chat/stream", json={"query": "rosuvastatin dose", "use_cache": False})
+    assert r.headers["content-type"].startswith("text/event-stream")
+    events = _events(r.text)
+
+    tokens = [d for kind, d in events if kind == "token"]
+    kind, done = events[-1]
+    assert tokens == ["Mocked ", "Gemini ", "Response"]
+    assert kind == "done" and done["answer"] == "Mocked Gemini Response"
+    assert done["agent"] == "cardio-pharma" and done["sources"][0]["n"] == 1
+
+    trace = client.get(f"/admin/traces/{done['trace_id']}", headers=ADMIN).json()
+    llm = next(s for s in trace["spans"] if s["name"] == "llm")
+    assert llm["output"]["streamed"] is True
+    session = client.get(f"/sessions/{done['session_id']}").json()
+    assert session["messages"][-1]["content"] == "Mocked Gemini Response"
+
+
+def test_chat_stream_validates_like_chat(client, mock_llm):
+    assert client.post("/chat/stream", json={"query": "  "}).status_code == 400
+    assert client.post("/chat/stream", json={"query": "hi", "agent": "nope"}).status_code == 400

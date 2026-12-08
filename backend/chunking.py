@@ -18,7 +18,7 @@ import re
 
 # Bump when chunking changes: startup re-indexes documents chunked by an
 # older version, even if their text did not change.
-CHUNKER_VERSION = 2
+CHUNKER_VERSION = 3
 
 MIN_SECTION_CHARS = 300   # shorter sections are merged into the next one
 
@@ -42,8 +42,11 @@ def is_heading(line: str) -> bool:
         return True
     letters = [c for c in line if c.isalpha()]
     words = line.split()
-    # "WARNINGS AND PRECAUTIONS": all caps, a few words, mostly letters
-    return len(letters) >= 6 and all(c.isupper() for c in letters) and 1 <= len(words) <= 8
+    # "WARNINGS AND PRECAUTIONS": all caps, a few words, mostly letters. Codes such
+    # as "UPJ:LPTR:R2" (label ids) are all caps too, but full of symbols and digits.
+    visible = [c for c in line if not c.isspace()]
+    mostly_letters = len(letters) >= 0.85 * len(visible)
+    return len(letters) >= 6 and mostly_letters and all(c.isupper() for c in letters) and 1 <= len(words) <= 8
 
 
 def chunk_spans(text: str, chunk_size: int = 1000, chunk_overlap: int = 200) -> list[tuple[int, int]]:

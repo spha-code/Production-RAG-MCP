@@ -178,7 +178,7 @@ async function sendMessage() {
     const startTime = Date.now();
 
     try {
-        const res = await fetch(`${API_BASE}/chat`, {
+        const res = await fetch(`${API_BASE}/chat/stream`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -194,9 +194,15 @@ async function sendMessage() {
             return;
         }
 
-        const data = await res.json();
         if (!res.ok) {
-            addChatMessage(`⚠️ ${data.detail || 'Request failed'}`, 'bot', 'system');
+            let detail = 'Request failed';
+            try { detail = (await res.json()).detail || detail; } catch (e) { /* not json */ }
+            addChatMessage(`⚠️ ${detail}`, 'bot', 'system');
+            return;
+        }
+        const data = await readAnswerStream(res);
+        if (!data) {
+            addChatMessage('❌ The answer stream ended early.', 'bot', 'system');
             return;
         }
         if (data.session_id) {
@@ -224,6 +230,48 @@ async function sendMessage() {
         sendBtn.disabled = false;
         input.focus();
     }
+}
+
+// Read Server-Sent Events from /chat/stream: show tokens as they arrive in a
+// temporary bubble, then return the final reply (sources, agent, trace id).
+async function readAnswerStream(res) {
+    const container = document.getElementById('chatMessages');
+    let bubble = null, textNode = null, final = null, buffer = '';
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let cut;
+        while ((cut = buffer.indexOf('\n\n')) >= 0) {
+            const block = buffer.slice(0, cut);
+            buffer = buffer.slice(cut + 2);
+            const event = (block.match(/^event: (.*)$/m) || [])[1];
+            const dataLine = (block.match(/^data: (.*)$/m) || [])[1];
+            if (!event || dataLine === undefined) continue;
+            const data = JSON.parse(dataLine);
+            if (event === 'token') {
+                if (!bubble) {
+                    hideThinkingIndicator();
+                    bubble = document.createElement('div');
+                    bubble.className = 'message message-bot streaming';
+                    const content = document.createElement('div');
+                    content.className = 'message-content';
+                    textNode = document.createTextNode('');
+                    content.appendChild(textNode);
+                    bubble.appendChild(content);
+                    container.appendChild(bubble);
+                }
+                textNode.data += data;            // text only: safe from XSS
+                container.scrollTop = container.scrollHeight;
+            } else if (event === 'done') {
+                final = data;
+            }
+        }
+    }
+    if (bubble) bubble.remove();               // replaced by the full message with citations
+    return final;
 }
 
 // ========== UI RENDERING ==========
