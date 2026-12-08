@@ -6,7 +6,7 @@ FastAPI backend, ChromaDB vector store, local Sentence-Transformers embeddings, 
 ## How it works
 
 1. **Upload**: a file (PDF, DOCX, TXT, MD, CSV) is saved to `documents/` and split by structure (`backend/chunking.py`): sections are found at headings (`# Title`, `2.2 Dosage ...`, `WARNINGS AND PRECAUTIONS`), each section is cut into ~1,000-character chunks (200 overlap) that never mix two sections, and every chunk starts with its document and section, e.g. `[crestor-rosuvastatin-fda-2026 | 2.6 Dosage Modifications Due to Drug Interactions]`, so a line like "do not exceed 5 mg" still says which drug it is about. PDF chunks also record their pages. Each chunk is embedded locally with `all-MiniLM-L6-v2` (384 numbers per chunk) into Chroma (`chroma/`). When the chunker changes (`CHUNKER_VERSION`), startup re-indexes existing documents automatically.
-2. **Ask**: retrieval has two stages. The question is embedded the same way and Chroma returns the 20 closest chunks. A cross-encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`, local, CPU) then reads the question together with each chunk, scores how well it answers it, and keeps the best `k` (default 3). Chunks scoring below −5 are dropped as unrelated (real questions score about +3 to +9, unrelated ones about −11). The reply says which mode answered it — `rag` when chunks were sent to the model, `general` when Gemini answered on its own, `library` for questions about the collection itself ("which documents do you have?"), answered from the document list — and lists the sources it used.
+2. **Ask**: retrieval has two stages. Candidates come from two searches merged with Reciprocal Rank Fusion (`backend/hybrid.py`): the 20 closest chunks by meaning (Chroma) and the 20 best keyword matches (BM25, which catches exact terms such as drug names, doses and codes that embeddings blur). A cross-encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`, local, CPU) then reads the question together with each chunk, scores how well it answers it, and keeps the best `k` (default 3). Chunks scoring below −5 are dropped as unrelated (real questions score about +3 to +9, unrelated ones about −11). The reply says which mode answered it — `rag` when chunks were sent to the model, `general` when Gemini answered on its own, `library` for questions about the collection itself ("which documents do you have?"), answered from the document list — and lists the sources it used.
 3. **Answer**: the chunks and the question go to Gemini, which answers only from them (or answers normally if no chunk is relevant).
 4. **Cache**: answers are cached by meaning. A rephrased question (cosine distance ≤ 0.20) gets the saved answer without calling Gemini. Each entry records which documents it used, so the cache survives restarts and new uploads, and editing or deleting a document discards only the answers built from it.
 5. **MCP**: `mcp_server.py` exposes the same retrieval path to MCP clients over Streamable HTTP. It is a thin adapter over the backend's `/search` and document-text endpoints, so it never opens Chroma or loads a second embedding model.
@@ -89,6 +89,7 @@ backend/
   gemini_llm.py       Gemini API calls and prompt building
   semantic_cache.py   Answer cache (separate Chroma collection)
   reranker.py         Cross-encoder that re-orders retrieved chunks
+  hybrid.py           BM25 keyword search + Reciprocal Rank Fusion
   chunking.py         Section-aware chunks with title prefix and page numbers
   routes/upload.py    Upload, chunking, document management, text extraction
 mcp_server.py         MCP adapter: search tool + document resource
@@ -136,7 +137,7 @@ uv run python -m eval.run_eval --limit 2        # quick check
 uv run python -m eval.run_eval --label rerank   # name the run
 ```
 
-To compare with and without the reranker on the same code and documents, switch it off with `RERANK_ENABLED=false` (then retrieval is plain vector search with the old 0.60 distance cutoff). `/health` shows which mode is on, and the result file records it:
+`HYBRID_ENABLED=false` turns off the BM25 half the same way (it only applies when the reranker is on). To compare with and without the reranker on the same code and documents, switch it off with `RERANK_ENABLED=false` (then retrieval is plain vector search with the old 0.60 distance cutoff). `/health` shows which mode is on, and the result file records it:
 
 ```powershell
 $env:RERANK_ENABLED = "false"; docker compose up -d   # baseline

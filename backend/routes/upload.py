@@ -17,6 +17,7 @@ import chardet
 
 from backend import semantic_cache
 from backend.chunking import CHUNKER_VERSION, chunk_document
+from backend.hybrid import keyword_index
 
 router = APIRouter(tags=["upload"])
 
@@ -136,6 +137,7 @@ def store_document_chunks(fastapi_app, document_id: str, chunks: List[str], meta
         metadatas=[{**flat_metadata, **(chunk_metas[i] if chunk_metas else {}), "chunk_idx": i}
                    for i in range(len(chunks))]
     )
+    keyword_index.invalidate()
 
     # 3. Existing cached answers stay valid: the new document is additional
     #    knowledge, it does not change what the other documents say.
@@ -284,6 +286,7 @@ def delete_document(document_id: str, request: Request):
 
     # Remove its chunks from the search index too, and forget answers that used it
     request.app.state.collection.delete(where={"doc_id": document_id})
+    keyword_index.invalidate()
     semantic_cache.forget_documents(request.app.state.cache, {document_id})
 
     del documents_metadata[document_id]

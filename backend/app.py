@@ -16,6 +16,7 @@ from collections import defaultdict
 from backend.gemini_llm import ask_llm, retrieval_mode, select_chunks
 from backend import reranker, semantic_cache
 from backend.chunking import CHUNKER_VERSION
+from backend.hybrid import keyword_index, rrf_merge
 from backend.routes.upload import process_document_sync, documents_metadata
 
 thread_store = defaultdict(list)   # thread_id -> list[dict]
@@ -32,8 +33,18 @@ RETRIEVAL_CANDIDATES = 20
 RETRIEVAL_MAX_DISTANCE = 0.60
 
 
+def _flag(name: str) -> bool:
+    return os.getenv(name, "true").strip().lower() not in ("0", "false", "no", "off")
+
+
 def rerank_enabled() -> bool:
-    return os.getenv("RERANK_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+    return _flag("RERANK_ENABLED")
+
+
+# Hybrid switch: HYBRID_ENABLED=false skips the BM25 keyword list. Hybrid only
+# applies with the reranker on, which provides the relevance cutoff.
+def hybrid_enabled() -> bool:
+    return _flag("HYBRID_ENABLED")
 
 # Questions about the collection itself ("which documents do you have?") are
 # answered from the document list, not from RAG: the chunks can't know which
@@ -119,11 +130,14 @@ def location(meta: dict) -> dict:
 def retrieve(query: str, k: int, emb: list[list[float]] | None = None) -> list[dict]:
     """Two-stage retrieval shared by /chat and /search.
 
-    1. Chroma returns the RETRIEVAL_CANDIDATES closest chunks (seed rows excluded).
+    1. Candidates: the RETRIEVAL_CANDIDATES closest chunks from Chroma (seed rows
+       excluded), merged by Reciprocal Rank Fusion with the top BM25 keyword
+       matches (backend/hybrid.py).
     2. The cross-encoder re-orders them; the best k scoring at least
        RERANK_MIN_SCORE are returned, best first.
 
-    Each hit: {"chunk", "meta", "distance", "score"}.
+    Each hit: {"chunk", "meta", "distance", "score"}; distance is None for a
+    chunk only the keyword search found.
     """
     if emb is None:
         emb = app.state.encoder.encode([query]).tolist()
@@ -133,19 +147,25 @@ def retrieve(query: str, k: int, emb: list[list[float]] | None = None) -> list[d
         where={"doc_id": {"$ne": "seed"}},
         include=["documents", "metadatas", "distances"],
     )
-    chunks = res["documents"][0] if res.get("documents") else []
-    metas = res["metadatas"][0] if res.get("metadatas") else []
-    distances = res["distances"][0] if res.get("distances") else []
+    vector_hits = [
+        {"id": i, "chunk": c, "meta": m or {}, "distance": d}
+        for i, c, m, d in zip(res["ids"][0], res["documents"][0], res["metadatas"][0], res["distances"][0])
+    ] if res.get("ids") else []
 
     if not rerank_enabled():
         return [
-            {"chunk": chunks[i], "meta": metas[i] or {}, "distance": distances[i], "score": None}
-            for i in range(len(chunks))
-            if distances[i] is not None and distances[i] <= RETRIEVAL_MAX_DISTANCE
+            {**h, "score": None} for h in vector_hits
+            if h["distance"] is not None and h["distance"] <= RETRIEVAL_MAX_DISTANCE
         ][:k]
 
+    candidates = vector_hits
+    if hybrid_enabled():
+        keyword_hits = keyword_index.search(app.state.collection, query, RETRIEVAL_CANDIDATES)
+        candidates = rrf_merge(vector_hits, keyword_hits, limit=RETRIEVAL_CANDIDATES + 10)
+
+    chunks = [h["chunk"] for h in candidates]
     return [
-        {"chunk": chunks[i], "meta": metas[i] or {}, "distance": distances[i], "score": score}
+        {**candidates[i], "score": score}
         for i, score in reranker.rerank(app.state.reranker, query, chunks, top_k=k)
     ]
 
@@ -441,6 +461,7 @@ async def health_check():
     return {
         "status": "healthy",
         "rerank": rerank_enabled(),
+        "hybrid": rerank_enabled() and hybrid_enabled(),
         "chroma_count": app.state.collection.count() if hasattr(app.state, 'collection') else 0,
         "uptime": time.time() - app.state.start_time if hasattr(app.state, 'start_time') else 0
     }

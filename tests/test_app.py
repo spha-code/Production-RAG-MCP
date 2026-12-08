@@ -419,3 +419,23 @@ def test_restart_reindex_keeps_the_real_filename(tmp_path, monkeypatch, mock_llm
         hits = second.post("/search", json={"query": "atorvastatin dose", "k": 1}).json()
     assert hits[0]["file"] == "label.txt"
     assert json.loads(meta_file.read_text())["chunker_version"] >= 2
+
+
+def test_hybrid_search_finds_an_exact_code_among_lookalikes(client, mock_llm):
+    """A rare exact token (a batch code) among many similar chunks."""
+    for i in range(25):
+        _upload_text(client, f"note{i}.txt", f"Product codes are listed in the catalogue, section {i}. "
+                                             "Each product code identifies one tablet strength.")
+    _upload_text(client, "target.txt", "Batch QX-7731 was recalled after a labelling error on the carton.")
+
+    hits = client.post("/search", json={"query": "product code QX-7731", "k": 5}).json()
+    assert hits[0]["file"] == "target.txt"
+    assert client.get("/health").json()["hybrid"] is True
+
+
+def test_keyword_index_sees_new_and_deleted_documents(client, mock_llm):
+    doc_id = _upload_text(client, "zeta.txt", "Zetaprofen tablets contain 50 mg of zetaprofen.").json()["document_id"]
+    assert client.post("/search", json={"query": "zetaprofen", "k": 3}).json()[0]["file"] == "zeta.txt"
+
+    client.delete(f"/upload/documents/{doc_id}")
+    assert all(h["file"] != "zeta.txt" for h in client.post("/search", json={"query": "zetaprofen", "k": 3}).json())
