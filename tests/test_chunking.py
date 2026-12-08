@@ -11,6 +11,8 @@ def test_headings_are_recognised_and_cleaned():
     assert is_heading("## Side effects")
     assert not is_heading("The dose is 5 mg once daily.")
     assert not is_heading("------")
+    assert not is_heading("UPJ:LPTR:R2")                  # a label code, not a title
+    assert is_heading("3 DOSAGE FORMS AND STRENGTHS")
     assert clean_heading("---- WARNINGS ----") == "WARNINGS"
     assert clean_heading("2.7 Funding  6") == "2.7 Funding"   # table-of-contents page number
 

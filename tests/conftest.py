@@ -29,6 +29,6 @@ def client(tmp_path, monkeypatch):
 def mock_llm():
     """Replace the Gemini call so tests never hit the network or use quota."""
     # Follow-up rewriting also calls the LLM: keep the question as it is.
-    with patch("backend.app.ask_llm") as mocked_ask,          patch("backend.app.rewrite_query", side_effect=lambda history, q: q):
+    with patch("backend.app.ask_llm") as mocked_ask,          patch("backend.app.rewrite_query", side_effect=lambda history, q: q),          patch("backend.app.stream_llm", side_effect=lambda *a, **k: iter(["Mocked ", "Gemini ", "Response"])):
         mocked_ask.return_value = "Mocked Gemini Response"
         yield mocked_ask

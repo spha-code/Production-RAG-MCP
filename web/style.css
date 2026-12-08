@@ -571,3 +571,4 @@ body {
 .feedback-btn:disabled { opacity: .45; cursor: default; }
 .feedback-btn.chosen { opacity: 1; border-color: #2563eb; }
 .trace-link { font-size: 12px; color: #6b7280; margin-left: 4px; }
+.message.streaming .message-content { white-space: pre-wrap; }

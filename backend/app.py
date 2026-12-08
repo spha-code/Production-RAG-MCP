@@ -14,7 +14,10 @@ import numpy as np
 
 # Module-style imports for Docker compatibility
 from backend.gemini_llm import (ask_llm, build_prompt, last_call, llm_provider, retrieval_mode,
-                                rewrite_query, select_chunks)
+                                rewrite_query, select_chunks, stream_llm)
+import queue
+import threading
+from fastapi.responses import StreamingResponse
 from backend import reranker, semantic_cache
 from backend.agents import GENERAL, documents_of, load_agents, route
 from backend.store import Store
@@ -457,10 +460,48 @@ def chat(req: ChatRequest):
 
     A plain def on purpose: FastAPI runs it in a worker thread, so a slow LLM
     call does not freeze the server for everyone else (an async def would)."""
+    validate_chat(req)
+    return run_chat(req)
+
+
+def validate_chat(req: ChatRequest) -> None:
     req.query = security.check_query(req.query)
     if req.agent and req.agent not in app.state.agents:
         raise HTTPException(status_code=400, detail=f"Unknown agent '{req.agent}'. See GET /agents.")
 
+
+@app.post("/chat/stream", dependencies=[Depends(security.limit_chat)])
+def chat_stream(req: ChatRequest):
+    """Same as /chat, but the answer arrives as Server-Sent Events while the model writes it:
+
+        event: token   data: "a piece of text"        (repeated)
+        event: done    data: {full ChatResponse}      (sources, agent, trace_id, ...)
+
+    Cached and library answers arrive in one `done` event without tokens."""
+    validate_chat(req)
+    events: queue.Queue = queue.Queue()
+
+    def work():
+        try:
+            resp = run_chat(req, on_token=lambda piece: events.put(("token", piece)))
+            events.put(("done", resp.model_dump()))
+        finally:
+            events.put(None)
+
+    threading.Thread(target=work, daemon=True).start()
+
+    def stream():
+        while (item := events.get()) is not None:
+            kind, data = item
+            yield f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    # X-Accel-Buffering: tell nginx to pass each event on immediately.
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+def run_chat(req: ChatRequest, on_token=None) -> ChatResponse:
+    """The traced chat pipeline; saves messages and the trace. on_token streams the answer."""
     store = app.state.store
     legacy = req.thread_id if req.thread_id and req.thread_id != "default" else None
     session_id = store.ensure_session(req.session_id or legacy, title=req.query.strip())
@@ -469,7 +510,7 @@ def chat(req: ChatRequest):
     trace.meta = {"llm_provider": llm_provider(), "rerank": rerank_enabled(),
                   "hybrid": rerank_enabled() and hybrid_enabled()}
     try:
-        resp = answer_question(req, session_id, trace)
+        resp = answer_question(req, session_id, trace, on_token)
         trace.finish(output={"answer": resp.answer, "mode": resp.mode, "agent": resp.agent,
                              "cached": resp.cached, "sources": [s.model_dump(exclude={"chunk"}) for s in resp.sources]})
     except Exception as e:
@@ -486,7 +527,7 @@ def chat(req: ChatRequest):
     return resp
 
 
-def answer_question(req: ChatRequest, session_id: str, trace: Trace) -> ChatResponse:
+def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=None) -> ChatResponse:
     store, agents = app.state.store, app.state.agents
 
     with trace.span("load_history") as s:
@@ -563,9 +604,17 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace) -> ChatResp
         s.output = {"system_prompt": system_prompt, "history_turns": len(history)}
 
     with trace.span("llm", input={"provider": llm_provider(), "question": query}) as s:
-        answer = ask_llm(query, [h["chunk"] for h in sent_hits], labels=labels, history=history,
-                         instructions=agent.instructions)
-        s.output = {"answer": answer, "model": last_call.get("model"), "provider": last_call.get("provider")}
+        llm_args = dict(labels=labels, history=history, instructions=agent.instructions)
+        if on_token is None:
+            answer = ask_llm(query, [h["chunk"] for h in sent_hits], **llm_args)
+        else:
+            pieces = []
+            for piece in stream_llm(query, [h["chunk"] for h in sent_hits], **llm_args):
+                pieces.append(piece)
+                on_token(piece)
+            answer = "".join(pieces)
+        s.output = {"answer": answer, "model": last_call.get("model"), "provider": last_call.get("provider"),
+                    "streamed": on_token is not None}
         failed = not isinstance(answer, str) or answer.startswith("❌")
         if failed:
             s.status, s.error = "error", str(answer)[:300]

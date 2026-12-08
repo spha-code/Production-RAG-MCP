@@ -20,6 +20,7 @@ FastAPI backend, ChromaDB vector store, local Sentence-Transformers embeddings, 
 - **Citations**: excerpts are numbered for the model, which cites them as [1], [2]. Each source in the reply has its number, file, pages and section.
 - **Tracing (LangSmith-style)**: every `/chat` call is saved as a trace of nested, timed steps: history, rewrite, embedding, routing, vector search, BM25, RRF, rerank (with scores), prompt (the exact system prompt), LLM (provider and model), and cache. Errors are recorded with their message.
 - **Admin page** at `/admin.html` lists sessions, traces (filterable to errors), the step waterfall of each answer with each step's input and output, 👍/👎 feedback, and documents with their agents. You can export or delete sessions there and reassign documents. It needs `ADMIN_API_KEY` set on the backend (in `.env`) and the same key typed into the page; without the key the admin API is off.
+- **Streaming**: `/chat/stream` sends the answer word by word (Gemini `streamGenerateContent`, or `stream: true` on llama-server); the trace is the same as for `/chat`.
 - **Second LLM**: `LLM_PROVIDER=local` answers with any OpenAI-compatible server, by default Qwen4 on llama-server at `LOCAL_LLM_URL` (Docker reaches the host via `host.docker.internal:8081`).
 
 ## Security
@@ -103,6 +104,7 @@ docker cp rag-backend:/app/chroma ./docker-backup/
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/chat` | Ask a question: `{"query": "...", "k": 3, "session_id": null, "agent": null, "use_cache": true}` (`use_cache: false` skips the semantic cache) → `{"answer": "...", "mode": "rag"\|"general"\|"library", "sources": [...], "cached": false}`. `sources` lists the chunks sent to the model, best first (`doc_id`, `file`, `chunk`, `section`, `page_start`/`page_end` for PDFs, `distance` from vector search, `score` from the reranker). |
+| `POST` | `/chat/stream` | Same body as `/chat`; the answer arrives as Server-Sent Events while the model writes it (`event: token` pieces, then `event: done` with the full reply). The web UI uses this. |
 | `POST` | `/search` | Retrieval only: `{"query": "...", "k": 5}` → `[{"doc_id", "file", "chunk", "section", "page_start", "page_end", "distance", "score"}]`, reranked, best first. No LLM call; used by the MCP server. |
 | `POST` | `/upload/` | Upload a file (multipart: `file`, optional `metadata`, `chunk_size`, `chunk_overlap`). Returns `409` if a document with the same extracted text already exists, whatever its filename. |
 | `GET` | `/upload/documents` | List uploaded documents |
