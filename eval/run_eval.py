@@ -149,8 +149,9 @@ async def main() -> None:
         "context_recall": ContextRecall(llm=llm),
     }
     gate = asyncio.Semaphore(args.parallel)
-    rerank = requests.get(f"{args.backend}/health", timeout=10).json().get("rerank")
-    print(f"Backend rerank: {rerank}")
+    health = requests.get(f"{args.backend}/health", timeout=10).json()
+    rerank, hybrid = health.get("rerank"), health.get("hybrid")
+    print(f"Backend rerank: {rerank}, hybrid: {hybrid}")
 
     started = time.time()
     rows = []
@@ -171,7 +172,7 @@ async def main() -> None:
     out = out_dir / f"{name}.json"
     out.write_text(json.dumps({
         "run": {"date": datetime.now().isoformat(timespec="seconds"), "label": args.label,
-                "judge": args.judge_model, "k": args.k, "rerank": rerank, "minutes": minutes},
+                "judge": args.judge_model, "k": args.k, "rerank": rerank, "hybrid": hybrid, "minutes": minutes},
         "averages": {m: average(rows, m) for m in METRICS},
         "samples": rows,
     }, indent=2, ensure_ascii=False), encoding="utf-8")
