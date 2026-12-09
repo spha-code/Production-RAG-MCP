@@ -26,6 +26,7 @@ from backend import security
 from fastapi import Depends
 from backend.chunking import CHUNKER_VERSION
 from backend.hybrid import keyword_index, rrf_merge
+from backend.instance_lock import InstanceLock
 from backend.routes.upload import process_document_sync, documents_metadata
 
 # Retrieval is two-stage: Chroma returns this many closest chunks, then the
@@ -292,7 +293,14 @@ def description_similarity(emb: list[list[float]]) -> dict[str, float]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print("🔄 Starting application lifespan...")
-    
+
+    # One process per data folder. Chroma's SQLite metadata and HNSW segments
+    # are not safe for concurrent writers: two backends sharing chroma/ corrupt
+    # the index ("Error finding id") and every search fails. The lock is held by
+    # the OS, so a crash or a forced kill releases it automatically.
+    lock_path = pathlib.Path(os.getenv("RAG_DB_PATH", "data/rag.db")).parent / "app.lock"
+    app.state.instance_lock = InstanceLock(lock_path).acquire()
+
     app.state.start_time = time.time()
     
     # 1. Load SentenceTransformer
@@ -455,8 +463,11 @@ async def lifespan(app: FastAPI):
         print(f"♻️ Keeping answer cache ({app.state.cache.count()} cached answers)")
 
     print("🚀 Application startup complete")
-    yield
-    app.state.store.close()
+    try:
+        yield
+    finally:
+        app.state.store.close()
+        app.state.instance_lock.release()
 
 # ---------- create FastAPI instance ----------
 app = FastAPI(title="ProductionRAG-MCP", version="0.1.0", lifespan=lifespan)
