@@ -103,6 +103,25 @@ def forget_documents(cache, doc_ids) -> int:
     return len(stale)
 
 
+def forget_stale(cache, is_stale) -> int:
+    """Delete cached answers for which `is_stale(answer)` is true.
+
+    Used at startup for refusals cached before the prompt stopped producing
+    them: replaying an old "I don't know" would hide the better answer that
+    the current code can give.
+    """
+    if cache.count() == 0:
+        return 0
+
+    entries = cache.get(include=["metadatas"])
+    stale = [entry_id for entry_id, meta in zip(entries["ids"], entries["metadatas"])
+             if is_stale(str((meta or {}).get("answer", "")))]
+    if stale:
+        cache.delete(ids=stale)
+        print(f"🧹 Forgot {len(stale)} stale cached answer(s)")
+    return len(stale)
+
+
 def clear(app) -> None:
     """Drop all cached answers, e.g. for a full reset."""
     client = app.state.chroma

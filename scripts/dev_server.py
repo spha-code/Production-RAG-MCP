@@ -7,7 +7,6 @@ Like nginx in Docker, requests to /api/... go to the backend with /api removed,
 everything else is served from web/. Data goes to ./documents, ./chroma and
 ./data of the folder you start it in.
 """
-import os
 from pathlib import Path
 
 from fastapi.staticfiles import StaticFiles
@@ -42,13 +41,8 @@ async def app(scope, receive, send):
     if path == "/api" or path.startswith("/api/"):
         inner = path[4:] or "/"
         scope = {**scope, "path": inner, "raw_path": inner.encode()}
-        if inner.startswith("/admin"):
-            # Dev convenience: inject X-Admin-Key so the admin page needs no key.
-            # The key stays server-side; only this local dev proxy does this.
-            admin_key = os.environ.get("ADMIN_API_KEY", "")
-            headers = [(k, v) for (k, v) in scope.get("headers", []) if k != b"x-admin-key"]
-            if admin_key:
-                headers.append((b"x-admin-key", admin_key.encode()))
-            scope = {**scope, "headers": headers}
+        # No key injection here: the admin page must send X-Admin-Key itself.
+        # A tunnel to this port must not expose sessions and traces to anyone
+        # with the URL, so the browser is authenticated exactly as in Docker.
         return await backend(scope, receive, send)
     return await serve_static(scope, receive, send)

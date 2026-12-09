@@ -75,6 +75,41 @@ def test_chat_errors_are_not_cached(client, mock_llm):
     assert mock_llm.call_count == 2
 
 
+def test_a_cached_refusal_from_an_older_version_is_not_replayed(client, mock_llm):
+    """Old caches may hold 'I don't know' answers; they must not shadow a real one."""
+    from backend import semantic_cache
+
+    question = "What is the capital of France?"
+    emb = app.state.encoder.encode([question]).tolist()
+    semantic_cache.save(app.state.cache, emb, question,
+                        "I don’t know based on the provided documents.", mode="general")
+
+    mock_llm.return_value = "Paris is the capital of France."
+    data = client.post("/chat", json={"query": question}).json()
+
+    assert data["cached"] is False
+    assert data["answer"] == "Paris is the capital of France."
+    mock_llm.assert_called_once()
+
+
+def test_restart_purges_cached_refusals(tmp_path, monkeypatch, mock_llm):
+    """Refusals cached before the prompt improved are deleted at startup."""
+    from backend import semantic_cache
+
+    monkeypatch.chdir(tmp_path)
+    documents_metadata.clear()
+    question = "What is the capital of France?"
+
+    with TestClient(app) as first:
+        emb = first.app.state.encoder.encode([question]).tolist()
+        semantic_cache.save(first.app.state.cache, emb, question,
+                            "I don't know based on the provided documents.", mode="general")
+        assert first.app.state.cache.count() == 1
+
+    with TestClient(app) as second:
+        assert second.app.state.cache.count() == 0
+
+
 def test_chat_reports_sources_when_documents_are_used(client, mock_llm):
     client.post(
         "/upload/",
@@ -384,8 +419,16 @@ def test_source_hit_counts_expected_documents_found():
     from eval.run_eval import source_hit
     assert source_hit(["a.pdf"], ["a.pdf", "b.pdf"]) == 1.0
     assert source_hit(["a.pdf", "c.pdf"], ["a.pdf", "a.pdf"]) == 0.5
+    assert source_hit(["A.pdf"], ["a.pdf"]) == 1.0   # file-name check ignores case
     assert source_hit(["a.pdf"], []) == 0.0
     assert source_hit(None, ["a.pdf"]) is None
+
+
+def test_eval_flags_old_refusals_but_not_marked_general_knowledge():
+    from eval.run_eval import is_refusal
+    assert is_refusal("I don’t know based on the provided documents.")
+    assert is_refusal("Sorry, this is not in my documents.")
+    assert not is_refusal("Tokyo is the capital.\n\nGeneral knowledge, not from your documents.")
 
 
 def test_search_hits_carry_their_section(client, mock_llm):

@@ -1,5 +1,6 @@
 # tests/test_security.py - limits, rate limiting, admin-only deletes, headers, CORS
 import io
+from pathlib import Path
 
 
 def _upload(client, name="a.txt", text="Some text about statins and LDL cholesterol.", **kw):
@@ -57,3 +58,31 @@ def test_cors_allows_only_configured_origins(client):
     assert ok.headers.get("access-control-allow-origin") == "http://localhost"
     evil = client.options("/chat", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
     assert "access-control-allow-origin" not in evil.headers
+
+
+def test_dev_proxy_does_not_inject_the_admin_key(monkeypatch):
+    """Port 8010 may be tunnelled: the proxy must not authenticate for the browser."""
+    from starlette.testclient import TestClient as StarletteClient
+
+    from scripts import dev_server
+
+    seen = {}
+
+    async def fake_backend(scope, receive, send):
+        seen.update(dict(scope["headers"]))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    monkeypatch.setattr(dev_server, "backend", fake_backend)
+    monkeypatch.setenv("ADMIN_API_KEY", "test-admin-key")
+    StarletteClient(dev_server.app).get("/api/admin/sessions")
+    assert b"x-admin-key" not in seen
+
+
+def test_admin_page_keeps_the_key_in_session_storage_only():
+    """The key is forgotten when the tab closes; never left in localStorage."""
+    js = (Path(__file__).parent.parent / "web" / "admin.js").read_text(encoding="utf-8")
+    assert "sessionStorage.setItem('adminKey'" in js
+    assert "sessionStorage.getItem('adminKey')" in js
+    assert "localStorage.setItem('adminKey'" not in js
+    assert "localStorage.getItem('adminKey')" not in js
