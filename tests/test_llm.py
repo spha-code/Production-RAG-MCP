@@ -31,7 +31,7 @@ def test_local_provider_unreachable_returns_a_clear_error(monkeypatch):
 
 
 def test_rag_prompt_numbers_excerpts_and_treats_them_as_data():
-    prompt, rag = build_prompt("rosuvastatin dose", ["Take 5 mg of rosuvastatin daily."],
+    prompt, rag = build_prompt("rosuvastatin dose", ["Take 5 mg of rosuvastatin daily for the recommended dose."],
                                labels=["crestor.pdf, p. 3"], instructions="You are a pharmacology assistant.")
     assert rag
     assert prompt.startswith("You are a pharmacology assistant.")

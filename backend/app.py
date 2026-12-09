@@ -13,8 +13,8 @@ import re
 import numpy as np
 
 # Module-style imports for Docker compatibility
-from backend.gemini_llm import (ask_llm, build_prompt, last_call, llm_provider, retrieval_mode,
-                                rewrite_query, select_chunks, stream_llm)
+from backend.gemini_llm import (ask_llm, build_prompt, is_fallback_answer, last_call, llm_provider,
+                                retrieval_mode, rewrite_query, select_chunks, stream_llm)
 import queue
 import threading
 from fastapi.responses import StreamingResponse
@@ -79,6 +79,54 @@ def library_answer() -> str:
     lines = [f"• {d.get('filename', '?')} ({d.get('total_chunks', '?')} chunks)" for d in docs]
     return f"{len(docs)} document(s) stored:\n" + "\n".join(lines)
 
+# Broad capability questions ("what can you do?", "what do you know?") are
+# answered from the agent and document lists, not from RAG: the chunks can't
+# describe the assistant itself. Patterns stay narrow — content questions like
+# "what do you know about Crestor?" must still go to RAG.
+OVERVIEW_PATTERNS = [
+    r"\bwhat can you do\b",
+    r"\bwhat do you know\b(?!\s+(about|regarding|concerning)\b)",
+    r"\bwhat (topics|subjects|areas) (do|can) you\b",
+    r"\bwhat are you (good at|capable of|used for)\b",
+    r"\bwhat can (i|we) ask (you )?(about|you)\b",
+    r"\b(what|which) (kind|type)s? of (questions|topics)\b",
+    r"\bhow (can|could) you help\b",
+]
+
+
+def is_overview_question(question: str) -> bool:
+    q = question.lower()
+    return any(re.search(p, q) for p in OVERVIEW_PATTERNS)
+
+
+def overview_answer(agents: dict) -> str:
+    """Describe what this assistant covers: specialist topics, documents, examples."""
+    specialists = [a for a in agents.values() if a.id != GENERAL]
+    docs = list(documents_metadata.values())
+    parts = []
+    if specialists:
+        lines = []
+        for a in specialists:
+            name = a.name or a.id
+            lines.append(f"• {name}: {a.description}" if a.description else f"• {name}")
+        parts.append("I can answer questions about these topics:\n" + "\n".join(lines))
+    else:
+        parts.append("I answer questions from the documents you upload.")
+    if docs:
+        shown = docs[:10]
+        lines = [f"• {d.get('filename', '?')}" for d in shown]
+        if len(docs) > len(shown):
+            lines.append(f"• …and {len(docs) - len(shown)} more")
+        parts.append(f"I currently search {len(docs)} document(s):\n" + "\n".join(lines))
+    else:
+        parts.append("No documents are uploaded yet — upload a file and ask away.")
+    parts.append(
+        "Try a specific question, for example:\n"
+        "• \"What are the side effects of X?\"\n"
+        "• \"Summarise the main findings in the documents.\""
+    )
+    return "\n\n".join(parts)
+
 # ---------- import upload router ----------
 try:
     from backend.routes.upload import router as upload_router
@@ -108,7 +156,7 @@ class Source(BaseModel):
 
 class ChatResponse(BaseModel):
     answer: str
-    mode: str = "general"          # "rag": chunks sent to the model; "library": answered from the document list
+    mode: str = "general"          # "rag", "library" (document list), "overview" (capabilities), or "general"
     sources: list[Source] = []     # the chunks the model was given, numbered as cited
     cached: bool = False           # answer replayed from the semantic cache
     agent: str = GENERAL           # the specialist agent that answered
@@ -538,6 +586,14 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
             s.output = {"documents": len(documents_metadata)}
         return ChatResponse(answer=answer, mode="library")
 
+    # Broad capability questions ("what can you do?"): answer from the agent
+    # and document lists. Not cached — the cache would replay stale topic lists.
+    if is_overview_question(req.query):
+        with trace.span("overview_answer") as s:
+            answer = overview_answer(agents)
+            s.output = {"agents": list(agents), "documents": len(documents_metadata)}
+        return ChatResponse(answer=answer, mode="overview")
+
     # Follow-ups ("and for children?") become standalone questions for retrieval.
     query = req.query.strip()
     if history:
@@ -615,7 +671,9 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
         if failed:
             s.status, s.error = "error", str(answer)[:300]
 
-    if use_cache and not failed:
+    # Never cache fallback answers: a wrong "I don't know" would be replayed
+    # for similar questions even after the retrieval improves.
+    if use_cache and not failed and not is_fallback_answer(answer):
         with trace.span("cache_save"):
             semantic_cache.save(app.state.cache, emb, query, answer,
                                 {src.doc_id for src in sources if src.doc_id}, mode,

@@ -17,6 +17,10 @@ def client(tmp_path, monkeypatch):
     The real embedding model is used (it's local and cached after first run).
     """
     monkeypatch.chdir(tmp_path)
+    # The developer's .env may define ADMIN_API_KEY, which would make destructive
+    # endpoints demand a header in every test. Unset it here: tests that need the
+    # admin key set it themselves with monkeypatch.setenv.
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
     documents_metadata.clear()
 
     with TestClient(app) as c:
