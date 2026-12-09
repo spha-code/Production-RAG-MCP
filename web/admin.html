@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="robots" content="noindex">
     <title>RAG Admin · Sessions & Traces</title>
-    <link rel="stylesheet" href="admin.css">
+    <link rel="stylesheet" href="admin.css?v=2">
 </head>
 <body>
 <header class="top">
@@ -15,7 +15,7 @@
         <button data-tab="traces" class="tab">Traces</button>
         <button data-tab="documents" class="tab">Documents & Agents</button>
     </nav>
-    <form id="keyForm" class="key-form" autocomplete="off">
+    <form id="keyForm" class="key-form" autocomplete="off" hidden>
         <input id="adminKey" type="password" placeholder="Admin key (ADMIN_API_KEY)">
         <button type="submit">Unlock</button>
         <button type="button" id="lockBtn" title="Forget the key">Lock</button>
@@ -35,10 +35,10 @@
         <ul id="list" class="list"></ul>
     </aside>
     <section id="detail" class="detail-pane">
-        <p class="hint">Enter the admin key, then pick a session or a trace.</p>
+        <p class="hint">Pick a session or a trace on the left.</p>
     </section>
 </main>
 
-<script src="admin.js"></script>
+<script src="admin.js?v=2"></script>
 </body>
 </html>
