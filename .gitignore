@@ -80,3 +80,6 @@ docker-backup/
 
 # Sessions and traces (SQLite)
 data/
+
+# Eval run artifacts (regenerate with scripts/eval_ragas.py)
+eval_results.json
