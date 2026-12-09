@@ -43,10 +43,12 @@ def ask_app(backend: str, question: str, k: int) -> dict:
     chat = r.json()
 
     # /chat returns only the first 300 characters of each chunk; /search runs
-    # the same retrieval and returns them whole.
-    hits = requests.post(
-        f"{backend}/search", json={"query": question, "k": k}, timeout=60
-    ).json()
+    # the same retrieval and returns them whole. The chat may have narrowed the
+    # search to the agent it routed to, so /search must use the same scope.
+    search = {"query": question, "k": k}
+    if chat.get("agent") and chat["agent"] != "general":
+        search["agent"] = chat["agent"]
+    hits = requests.post(f"{backend}/search", json=search, timeout=60).json()
     contexts = []
     for s in chat.get("sources", []):
         full = next((h["chunk"] for h in hits if h["chunk"].startswith(s["chunk"])), None)
@@ -61,7 +63,26 @@ def source_hit(expected: list[str] | None, retrieved: list[str]) -> float | None
     No LLM: a plain check of file names. None when the question lists no sources."""
     if not expected:
         return None
-    return round(sum(f in retrieved for f in expected) / len(expected), 3)
+    found = {str(f).strip().lower() for f in retrieved}
+    return round(sum(str(f).strip().lower() in found for f in expected) / len(expected), 3)
+
+
+# The old failure mode: a bare "sorry, I don't know, this is not in my
+# documents" instead of an answer. A marked "General knowledge, not from your
+# documents" answer is the intended fallback and does not count as a refusal.
+REFUSAL_MARKERS = (
+    "i don't know based on the provided documents",
+    "i don\u2019t know based on the provided documents",
+    "not in my documents",
+    "not in your documents",
+    "not in the provided documents",
+    "not included in the provided documents",
+)
+
+
+def is_refusal(answer: str) -> bool:
+    t = (answer or "").lower()
+    return any(m in t for m in REFUSAL_MARKERS)
 
 
 # ------------------------------------------------------------
@@ -107,14 +128,15 @@ def average(rows: list[dict], metric: str) -> float | None:
 def print_table(rows: list[dict]) -> None:
     short = {"faithfulness": "faith", "answer_relevancy": "relev",
              "context_precision": "c.prec", "context_recall": "c.rec", "source_hit": "src"}
-    print("\n" + f"{'#':>2}  {'mode':<8}" + "".join(f"{short[m]:>8}" for m in METRICS) + "  question")
+    print("\n" + f"{'#':>2}  {'mode':<8}{'ref':>4}" + "".join(f"{short[m]:>8}" for m in METRICS) + "  question")
     for i, r in enumerate(rows, 1):
         cells = "".join(
             f"{r['scores'][m]:>8.2f}" if r["scores"].get(m) is not None else f"{'-':>8}"
             for m in METRICS
         )
-        print(f"{i:>2}  {str(r['mode']):<8}{cells}  {r['question'][:50]}")
-    print(f"{'':>2}  {'AVERAGE':<8}" + "".join(
+        flag = f"{'YES':>4}" if r.get("refused") else f"{'':>4}"
+        print(f"{i:>2}  {str(r['mode']):<8}{flag}{cells}  {r['question'][:50]}")
+    print(f"{'':>2}  {'AVERAGE':<8}{'':>4}" + "".join(
         f"{average(rows, m):>8.2f}" if average(rows, m) is not None else f"{'-':>8}"
         for m in METRICS
     ))
@@ -149,7 +171,11 @@ async def main() -> None:
         "context_recall": ContextRecall(llm=llm),
     }
     gate = asyncio.Semaphore(args.parallel)
-    health = requests.get(f"{args.backend}/health", timeout=10).json()
+    try:
+        health = requests.get(f"{args.backend}/health", timeout=10).json()
+    except requests.RequestException as e:
+        raise SystemExit(f"Cannot reach the backend at {args.backend}: {e}\n"
+                         "Start it first (see README: Run / Evaluating answers).")
     rerank, hybrid = health.get("rerank"), health.get("hybrid")
     print(f"Backend rerank: {rerank}, hybrid: {hybrid}")
 
@@ -159,12 +185,14 @@ async def main() -> None:
         print(f"[{i}/{len(testset)}] {item['question']}")
         sample = {**item, **ask_app(args.backend, item["question"], args.k)}
         sample["scores"] = await score(sample, metrics, gate)
-        print(f"   mode={sample['mode']}  {sample['scores']}")
+        sample["refused"] = is_refusal(sample["answer"])
+        print(f"   mode={sample['mode']}  refused={sample['refused']}  {sample['scores']}")
         rows.append(sample)
 
     print_table(rows)
     minutes = round((time.time() - started) / 60, 1)
-    print(f"\n{len(rows)} questions in {minutes} min")
+    refusals = sum(bool(r.get("refused")) for r in rows)
+    print(f"\n{len(rows)} questions in {minutes} min, {refusals} refusal(s)")
 
     out_dir = HERE / "results"
     out_dir.mkdir(exist_ok=True)
@@ -172,7 +200,8 @@ async def main() -> None:
     out = out_dir / f"{name}.json"
     out.write_text(json.dumps({
         "run": {"date": datetime.now().isoformat(timespec="seconds"), "label": args.label,
-                "judge": args.judge_model, "k": args.k, "rerank": rerank, "hybrid": hybrid, "minutes": minutes},
+                "judge": args.judge_model, "k": args.k, "rerank": rerank, "hybrid": hybrid,
+                "minutes": minutes, "refusals": refusals},
         "averages": {m: average(rows, m) for m in METRICS},
         "samples": rows,
     }, indent=2, ensure_ascii=False), encoding="utf-8")

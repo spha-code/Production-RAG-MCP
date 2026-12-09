@@ -445,6 +445,10 @@ async def lifespan(app: FastAPI):
 
     # 6. Answer cache: only discard answers that used an edited/deleted document.
     app.state.cache = semantic_cache.open_cache(app.state.chroma)
+    # Refusals cached by older versions ("I don't know based on the provided
+    # documents") must never be replayed: the current prompt answers those
+    # questions instead of refusing.
+    semantic_cache.forget_stale(app.state.cache, is_fallback_answer)
     if changed_ids:
         semantic_cache.forget_documents(app.state.cache, changed_ids)
     else:
@@ -629,8 +633,11 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
     if use_cache:
         with trace.span("cache_lookup", input={"max_distance": semantic_cache.CACHE_MAX_DISTANCE}) as s:
             cached = semantic_cache.lookup(app.state.cache, emb)
-            s.output = {"hit": cached is not None}
-        if cached is not None:
+            # Never replay a cached refusal: the current prompt answers those
+            # questions, and a stale "I don't know" must not shadow that.
+            replay = cached is not None and not is_fallback_answer(cached["answer"])
+            s.output = {"hit": cached is not None, "replayed": replay}
+        if replay:
             return ChatResponse(answer=cached["answer"], mode=cached["mode"], cached=True, agent=agent_id,
                                 sources=[Source(**src) for src in cached["sources"]],
                                 rewritten_query=rewritten)
