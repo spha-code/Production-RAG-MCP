@@ -92,6 +92,8 @@ docker compose up -d --build
 API docs are also published at http://127.0.0.1:8000/docs (localhost only).
 The web UI (`web/`) calls the backend through nginx at `/api/...`, so opening `web/index.html` directly won't work.
 
+Only one app instance may use a data folder at a time. On startup the app takes an OS file lock on `data/app.lock` (next to `RAG_DB_PATH`); a second backend or dev server for the same folder refuses to start with a clear message instead of corrupting Chroma. The operating system drops the lock when the process exits, so a crash or a forced stop never leaves a stale lock behind — the file may stay on disk, but the next start can reuse it.
+
 Uploaded documents and the vector index are stored in the Docker volumes `rag-documents` and `rag-chroma`, separate from your local `documents/` and `chroma/`. They survive rebuilds and `docker compose down`; only `docker compose down -v` deletes them. To back them up:
 
 ```bash
@@ -134,6 +136,7 @@ backend/
   routes/admin.py     Admin API: sessions, traces, documents & agents
   agents.py           Specialist agents and the router
   store.py            SQLite: sessions, messages, traces, spans, feedback
+  instance_lock.py    OS file lock: one app instance per data folder
   tracing.py          Trace/span recorder
 mcp_server.py         MCP adapter: search tool + document resource
 documents/            Uploaded originals (source of truth)
