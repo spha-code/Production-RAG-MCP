@@ -26,6 +26,10 @@ from pathlib import Path
 
 GENERAL = "general"
 MIN_DESCRIPTION_SIMILARITY = 0.30   # below this, the description alone does not pick an agent
+# Votes are 1.0/rank over the top-5 hits, so a single rank-1 keyword hit is 1.0
+# and a rank-2 hit is 0.5. Require real agreement: at least a full vote AND a
+# majority of the total, otherwise route to GENERAL.
+MIN_ROUTE_VOTES = 1.0
 
 
 @dataclass
@@ -97,8 +101,11 @@ def route(hits: list[dict], description_similarity: dict[str, float],
     best = ranked[0]
     if votes[best] > 0:
         runner_up = votes[ranked[1]] if len(ranked) > 1 else 0.0
-        # Clearly ahead: more than half of the total vote weight.
-        if votes[best] > runner_up and votes[best] >= 0.5 * sum(votes.values()):
+        # Clearly ahead: at least a full vote, more than half of the total vote
+        # weight, and ahead of the runner-up. A single weak keyword hit
+        # (e.g. one chunk sharing one word) is not enough to pick a specialist.
+        if (votes[best] >= MIN_ROUTE_VOTES and votes[best] > runner_up
+                and votes[best] >= 0.5 * sum(votes.values())):
             return best, scores
         return GENERAL, scores
     best_sim = max(votes, key=lambda a: description_similarity.get(a, 0.0))

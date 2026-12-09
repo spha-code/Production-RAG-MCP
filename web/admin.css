@@ -3,6 +3,8 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-ser
 button { font: inherit; cursor: pointer; }
 .top { display: flex; align-items: center; gap: 20px; padding: 10px 20px; background: #24292f; color: #fff; }
 .top h1 { font-size: 17px; margin: 0; }
+.back-link { color: #d0d7de; font-size: 13px; text-decoration: none; }
+.back-link:hover { color: #fff; text-decoration: underline; }
 .top nav { display: flex; gap: 4px; }
 .tab { background: transparent; color: #d0d7de; border: 0; padding: 6px 12px; border-radius: 6px; }
 .tab.active, .tab:hover { background: #3b434b; color: #fff; }
