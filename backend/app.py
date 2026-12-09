@@ -80,14 +80,10 @@ def library_answer() -> str:
     return f"{len(docs)} document(s) stored:\n" + "\n".join(lines)
 
 # ---------- import upload router ----------
-print("=== DEBUG: Starting app setup ===")
 try:
     from backend.routes.upload import router as upload_router
-    print(f"✅ Upload router imported: {upload_router}")
 except Exception as e:
-    print(f"❌ Import error: {e}")
-    import traceback
-    traceback.print_exc()
+    print(f"WARNING: upload router failed to import: {e}")
     upload_router = None
 
 # ---------- request/response models ----------

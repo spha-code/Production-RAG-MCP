@@ -21,7 +21,7 @@ function el(tag, attrs = {}, ...children) {
 }
 // replaceChildren() would print "null" for skipped parts: drop them first.
 const fill = (node, ...children) => node.replaceChildren(...children.flat().filter(c => c != null && c !== false));
-const key = () => sessionStorage.getItem('adminKey') || '';
+const key = () => localStorage.getItem('adminKey') || '';
 const when = (ts) => ts ? new Date(ts * 1000).toLocaleString() : '';
 const ms = (v) => v == null ? '' : v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${Math.round(v)} ms`;
 const json = (v) => JSON.stringify(v, null, 2);
@@ -208,15 +208,34 @@ async function route() {
     } catch (err) { showError(err); }
 }
 
+// The dev server injects X-Admin-Key itself, so data loads without any key.
+// Only a 401 (e.g. a production deployment without injection) shows the unlock form.
+function showKeyForm(msg) {
+    $('keyForm').hidden = false;
+    $('adminKey').placeholder = 'Admin key (ADMIN_API_KEY)';
+    showError(msg ? new Error(msg) : null);
+}
+
 async function refresh() {
-    if (!key()) { showError(new Error('Enter the admin key (ADMIN_API_KEY from the backend .env).')); return; }
     try {
         await Promise.all([loadStats(), loadList()]);
         showError(null);
+        $('keyForm').hidden = true;
         const hint = document.querySelector('.detail-pane > .hint');
         if (hint && !location.hash) hint.textContent = 'Pick a session or a trace on the left.';
     }
-    catch (err) { showError(err); }
+    catch (err) {
+        if (String(err.message || err).startsWith('401')) {
+            // Stale saved key: drop it, then ask for a fresh one.
+            const hadKey = !!key();
+            localStorage.removeItem('adminKey');
+            showKeyForm(hadKey
+                ? 'The saved admin key was rejected by the server — type the correct ADMIN_API_KEY and press Unlock.'
+                : 'This server requires an admin key — type the ADMIN_API_KEY from the backend .env and press Unlock.');
+            return;
+        }
+        showError(err);
+    }
 }
 
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
@@ -226,11 +245,11 @@ document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', (
 }));
 $('keyForm').addEventListener('submit', (e) => {
     e.preventDefault();
-    sessionStorage.setItem('adminKey', $('adminKey').value.trim());   // this tab only, gone when closed
+    localStorage.setItem('adminKey', $('adminKey').value.trim());   // saved for all tabs, cleared by Lock
     $('adminKey').value = '';
     refresh().then(route);
 });
-$('lockBtn').addEventListener('click', () => { sessionStorage.removeItem('adminKey'); location.reload(); });
+$('lockBtn').addEventListener('click', () => { localStorage.removeItem('adminKey'); location.reload(); });
 $('refreshBtn').addEventListener('click', refresh);
 $('search').addEventListener('input', () => { clearTimeout(window._t); window._t = setTimeout(refresh, 300); });
 $('errorsOnly').addEventListener('change', refresh);
