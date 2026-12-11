@@ -30,11 +30,18 @@ def test_upload_is_searchable_immediately(client, mock_llm):
     assert any("Ibuprofen" in c for c in chunks)
 
 
-def test_upload_keeps_cache(client, mock_llm):
-    client.post("/chat", json={"query": "What is the ibuprofen dose?"})
+def test_upload_invalidates_a_general_answer_the_new_document_covers(client, mock_llm):
+    """A cached 'general' answer must not hide what retrieval can now ground:
+    after the upload the question routes to rag mode, so the cache is skipped."""
+    first = client.post("/chat", json={"query": "What is the ibuprofen dose?"}).json()
+    assert first["mode"] == "general"
+
     upload(client)
-    client.post("/chat", json={"query": "What is the ibuprofen dose?"})
-    assert mock_llm.call_count == 1  # adding a document leaves cached answers alone
+
+    second = client.post("/chat", json={"query": "What is the ibuprofen dose?"}).json()
+    assert second["cached"] is False
+    assert second["mode"] == "rag"
+    assert mock_llm.call_count == 2
 
 
 def test_delete_forgets_only_that_documents_cached_answers(client, mock_llm):
