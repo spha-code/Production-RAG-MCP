@@ -42,7 +42,7 @@ body {
 
 .main-content {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 30px;
     margin-bottom: 30px;
 }
@@ -303,6 +303,7 @@ body {
 
 .doc-list {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 12px;
 }
 
@@ -311,6 +312,7 @@ body {
     position: relative;
     display: flex;
     align-items: center;
+    min-width: 0;
     gap: 16px;
     padding: 16px 20px 16px 24px;
     border-radius: 14px;
@@ -607,7 +609,7 @@ body {
 /* System Stats */
 .stats-grid {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 15px;
     margin-top: 20px;
 }
@@ -633,7 +635,7 @@ body {
 /* Responsive */
 @media (max-width: 968px) {
     .main-content {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 
     .app-title {
@@ -641,7 +643,7 @@ body {
     }
 
     .stats-grid {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 }
 
