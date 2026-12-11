@@ -133,6 +133,7 @@ def call_gemini(
     rag: bool,
     retries: int = 2,
     history: list[dict] | None = None,
+    timeout: float = 45,
 ) -> str:
     if not GEMINI_API_KEY:
         return "LLM not configured (GEMINI_API_KEY missing)."
@@ -154,7 +155,7 @@ def call_gemini(
     }
 
     try:
-        r = _session.post(f"{API_BASE}/{model}:generateContent", json=payload, timeout=45)
+        r = _session.post(f"{API_BASE}/{model}:generateContent", json=payload, timeout=timeout)
 
         if r.status_code == 200:
             data = r.json()
@@ -165,7 +166,7 @@ def call_gemini(
         # Overloaded or rate-limited: wait briefly and retry
         if r.status_code in (429, 503) and retries > 0:
             time.sleep(3)
-            return call_gemini(system_prompt, question, model, max_tokens, rag, retries - 1, history)
+            return call_gemini(system_prompt, question, model, max_tokens, rag, retries - 1, history, timeout)
 
         return f"❌ API error {r.status_code}: {r.text[:120]}"
 
@@ -180,22 +181,63 @@ understood without the conversation (resolve "it", "that drug", "and for childre
 Keep names, numbers and units exactly. If it is already standalone, return it unchanged.
 Reply with the question only."""
 
+# Hard cap for the rewrite call: it runs before retrieval, so every second here
+# is a second the user stares at the spinner without a single token.
+COMPLETE_TIMEOUT = 10
+
+# Cues that the message depends on the conversation and really needs rewriting.
+# A question without any of them is returned as-is: the rewrite LLM call would
+# only add latency (it used to cost 37s when Gemini was slow).
+_FOLLOWUP_CUE = re.compile(
+    r"\b(it|its|they|them|their|he|she|her|him|his|this|that|these|those|there|"
+    r"also|too|either|then|instead|anyway|otherwise|still|again|else|same|"
+    r"previous|earlier|above)\b"
+    r"|^(and|but|so|or|plus|next)\b"
+    r"|\b(what|how)\s+about\b",
+    re.IGNORECASE,
+)
+_GREETING = re.compile(
+    r"^(hi+|hey+|hello+|hallo|yo|thanks|thank\s+you|ty|"
+    r"good\s+(morning|afternoon|evening|day))[\s!.?]*$",
+    re.IGNORECASE,
+)
+
+
+def needs_rewrite(question: str) -> bool:
+    """True when the message likely cannot stand alone ("and for children?")."""
+    q = question.strip()
+    if _GREETING.match(q):
+        return False
+    if len(q.split()) < 4:          # short fragment: almost always a follow-up
+        return True
+    return bool(_FOLLOWUP_CUE.search(q))
+
 
 def complete(system_prompt: str, question: str, max_tokens: int = 120) -> str:
-    """One short LLM call with the configured provider (no history, low temperature)."""
+    """One short LLM call with the configured provider (no history, low temperature).
+
+    Best-effort and bounded: callers (query rewriting) fall back to the original
+    question on any failure, so a slow or busy model must not be able to stall
+    the chat pipeline the way an unbounded 45s call with retries did."""
     if llm_provider() == "local":
-        return call_local(system_prompt, question, max_tokens, rag=True)
+        return call_local(system_prompt, question, max_tokens, rag=True, timeout=COMPLETE_TIMEOUT)
     answer = ""
     for model in MODELS:
-        answer = call_gemini(system_prompt, question, model, max_tokens, rag=True)
+        answer = call_gemini(system_prompt, question, model, max_tokens, rag=True,
+                             retries=0, timeout=COMPLETE_TIMEOUT)
         if not answer.startswith("❌"):
             return answer
     return answer
 
 
 def rewrite_query(history: list[dict], question: str) -> str:
-    """Standalone version of a follow-up question. Falls back to the original on any error."""
-    if not history:
+    """Standalone version of a follow-up question. Falls back to the original on any error.
+
+    Skips the LLM call entirely when the message clearly stands alone (no
+    anaphora, not a fragment): the call used to add up to ~40s of latency
+    before retrieval for every question in a session.
+    """
+    if not history or not needs_rewrite(question):
         return question
     convo = "\n".join(f"User: {t['user']}\nAssistant: {t['bot'][:400]}" for t in history[-3:])
     out = complete(REWRITE_PROMPT, f"Conversation:\n{convo}\n\nLast message: {question}")
@@ -221,14 +263,14 @@ def llm_provider() -> str:
 
 
 def call_local(system_prompt: str, question: str, max_tokens: int, rag: bool,
-               history: list[dict] | None = None) -> str:
+               history: list[dict] | None = None, timeout: float = 180) -> str:
     messages = [{"role": "system", "content": system_prompt}]
     for turn in history or []:
         messages += [{"role": "user", "content": turn["user"]},
                      {"role": "assistant", "content": turn["bot"]}]
     messages.append({"role": "user", "content": question})
     try:
-        r = requests.post(f"{LOCAL_LLM_URL}/chat/completions", timeout=180, json={
+        r = requests.post(f"{LOCAL_LLM_URL}/chat/completions", timeout=timeout, json={
             "model": LOCAL_LLM_MODEL, "messages": messages,
             "max_tokens": max_tokens, "temperature": 0.2 if rag else 0.7,
             # Qwen-style thinking makes answers several times slower; not needed here.
@@ -255,13 +297,16 @@ RULES:
 - Cite the excerpts you use with their number in square brackets, e.g. [1] or [1][3],
   right after the sentence they support.
 - If the context only partially covers the question, answer the covered parts
-  with citations, then say which parts are missing.
-- If the context does not cover the question, do NOT just refuse: start with
-  one short line saying the documents do not cover it, then give a helpful
-  answer from general knowledge. Mark that part with the exact sentence
-  "General knowledge, not from your documents" and do not cite anything in it.
+  with citations, then add one short sentence naming what the documents do not
+  cover. Never invent document content.
+- If the context does not cover the question, answer helpfully from general
+  knowledge, but cite nothing and never present general knowledge as coming
+  from the documents.
 """.strip()
 
+# Phrases that mark answers from older prompt versions (forced refusals and
+# the forced "General knowledge…" disclaimer sentence). New answers must not
+# contain them; they are used to purge stale cache entries and skip replay.
 FALLBACK_MARKERS = (
     "general knowledge, not from your documents",
     "i don\u2019t know based on the provided documents",
@@ -269,7 +314,7 @@ FALLBACK_MARKERS = (
 )
 
 def is_fallback_answer(text: str) -> bool:
-    """True for refusal / general-knowledge answers that must never be cached."""
+    """True for stale-style answers that must never be cached or replayed."""
     t = (text or "").lower()
     return any(m in t for m in FALLBACK_MARKERS)
 
@@ -307,9 +352,8 @@ def build_prompt(question: str, chunks: list[str], files: list[str] | None = Non
     if relevant:
         return f"{role}\n\n{RAG_RULES}\n\n<context>\n{context}\n</context>", True
     return f"{role}\nNo document excerpts matched this question. Answer helpfully " \
-           "from general knowledge, but start with one short line saying the answer " \
-           "does not come from the uploaded documents and mark the answer with the " \
-           "exact sentence: \"General knowledge, not from your documents\".", False
+           "from general knowledge. Do not cite documents and never present the " \
+           "answer as coming from the uploaded documents.", False
 
 
 # ============================================================

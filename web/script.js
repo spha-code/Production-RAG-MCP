@@ -297,6 +297,12 @@ function addChatMessage(text, sender, mode = 'general', responseTime = null, sou
         const icon = document.createElement('span');
         icon.className = `mode-indicator mode-${mode === 'rag' || mode === 'library' ? 'doc' : 'gen'}`;
         icon.textContent = { rag: '📄', library: '📚' }[mode] || '💬';
+        // The groundedness disclaimer lives here, not in the answer text:
+        // a tooltip on a small icon instead of a sentence in every message.
+        icon.title = {
+            rag: 'Answered from your documents',
+            library: 'From your document library',
+        }[mode] || 'General knowledge — not from your documents';
         contentDiv.appendChild(icon);
     }
 
@@ -376,8 +382,14 @@ function updateChatModeIndicator(mode) {
     const el = document.getElementById('chatModeIndicator');
     if (!el) return;
     const labels = { rag: '📄 Document Mode', library: '📚 Library', general: '💬 General Mode' };
+    const tips = {
+        rag: 'The last answer used excerpts from your documents',
+        library: 'The last answer came from your document library',
+        general: 'The last answer came from general knowledge, not your documents',
+    };
     el.className = `mode-indicator ${mode === 'rag' || mode === 'library' ? 'mode-doc' : 'mode-gen'}`;
     el.textContent = labels[mode] || labels.general;
+    el.title = tips[mode] || tips.general;
 }
 
 function recordResponseTime(ms) {

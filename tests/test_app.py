@@ -103,6 +103,23 @@ def test_a_cached_refusal_from_an_older_version_is_not_replayed(client, mock_llm
     mock_llm.assert_called_once()
 
 
+def test_cached_general_answer_is_not_replayed_once_a_document_covers_it(client, mock_llm):
+    """Mode mismatch invalidates the cache: a 'general' answer cached before the
+    upload must not hide the grounded answer retrieval can now produce."""
+    question = "At what temperature does water boil at sea level?"
+    first = client.post("/chat", json={"query": question})
+    assert first.json()["mode"] == "general"          # nothing uploaded yet
+
+    client.post("/upload/", files={"file": ("water.txt", io.BytesIO(
+        "Pure water boils at 100 degrees Celsius at sea level pressure.".encode()), "text/plain")},
+        data={"chunk_size": 500, "chunk_overlap": 50})
+
+    second = client.post("/chat", json={"query": question})
+    assert second.json()["cached"] is False           # stale general answer skipped
+    assert second.json()["mode"] == "rag"
+    assert mock_llm.call_count == 2
+
+
 def test_restart_purges_cached_refusals(tmp_path, monkeypatch, mock_llm):
     """Refusals cached before the prompt improved are deleted at startup."""
     from backend import semantic_cache

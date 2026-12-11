@@ -647,6 +647,10 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
         doc_ids = None if agent_id == GENERAL else documents_of(agent, documents_metadata)
         hits = retrieve(query, k, emb=emb, doc_ids=doc_ids, trace=trace)
 
+    # Which chunks actually go to the model, numbered for citations.
+    chunks = [h["chunk"] for h in hits]
+    mode = retrieval_mode(query, chunks)
+
     # Semantic cache: reuse the answer to a question with the same meaning.
     use_cache = req.use_cache and not req.agent
     if use_cache:
@@ -654,16 +658,17 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
             cached = semantic_cache.lookup(app.state.cache, emb)
             # Never replay a cached refusal: the current prompt answers those
             # questions, and a stale "I don't know" must not shadow that.
-            replay = cached is not None and not is_fallback_answer(cached["answer"])
-            s.output = {"hit": cached is not None, "replayed": replay}
+            # Also never replay across modes: a "general knowledge" answer
+            # cached before a covering document was uploaded must not hide the
+            # grounded answer retrieval can now produce (and vice versa).
+            replay = (cached is not None and cached["mode"] == mode
+                      and not is_fallback_answer(cached["answer"]))
+            s.output = {"hit": cached is not None, "replayed": replay, "mode": mode}
         if replay:
             return ChatResponse(answer=cached["answer"], mode=cached["mode"], cached=True, agent=agent_id,
                                 sources=[Source(**src) for src in cached["sources"]],
                                 rewritten_query=rewritten)
 
-    # Which chunks actually go to the model, numbered for citations.
-    chunks = [h["chunk"] for h in hits]
-    mode = retrieval_mode(query, chunks)
     sent = select_chunks(chunks) if mode == "rag" else []
     by_text = {h["chunk"].strip(): h for h in hits}
     sent_hits = [by_text[c] for c in sent if c in by_text]
@@ -702,7 +707,9 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
             raise LLMError(str(answer)[:300])
 
     # Never cache fallback answers: a wrong "I don't know" would be replayed
-    # for similar questions even after the retrieval improves.
+    # for similar questions even after the retrieval improves. Grounded and
+    # general answers are both cacheable: replay is mode-checked above, so a
+    # general answer stops being replayed as soon as documents cover the topic.
     if use_cache and not failed and not is_fallback_answer(answer):
         with trace.span("cache_save"):
             semantic_cache.save(app.state.cache, emb, query, answer,
