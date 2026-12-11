@@ -1,4 +1,5 @@
 # tests/test_admin_eval.py - the admin evaluation endpoints (subprocess mocked)
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -87,3 +88,18 @@ def test_status_never_leaks_the_process_handle(client, admin_key):
     data = client.get("/admin/eval/status", headers=ADMIN).json()
     assert "process" not in data
     assert data["elapsed_s"] is not None
+
+
+def test_the_last_saved_run_is_loaded_from_disk(tmp_path, monkeypatch):
+    path = tmp_path / "eval_results.json"
+    path.write_text(json.dumps({"judge_model": "m", "averages": {"faithfulness": 0.5}, "results": []}),
+                    encoding="utf-8")
+    monkeypatch.setattr(admin, "EVAL_RESULTS", path)
+    assert admin._load_saved_results()["averages"]["faithfulness"] == 0.5
+
+
+def test_a_broken_saved_run_is_ignored(tmp_path, monkeypatch):
+    path = tmp_path / "eval_results.json"
+    path.write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(admin, "EVAL_RESULTS", path)
+    assert admin._load_saved_results() is None
