@@ -420,6 +420,10 @@ async def lifespan(app: FastAPI):
                 meta["text_hash"] = result["text_hash"]
                 meta["chunker_version"] = CHUNKER_VERSION
                 meta["total_chunks"] = len(result["chunks"])
+                meta["title"] = result["title"]
+                meta["preview"] = result["preview"]
+                meta["section"] = result["section"]
+                meta["page_count"] = result["page_count"]
                 meta_file.write_text(json.dumps(meta, indent=2))
                 documents_metadata[doc_folder.name] = meta
                 if content_changed:
