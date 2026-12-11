@@ -312,6 +312,9 @@ async def lifespan(app: FastAPI):
 
     # Sessions, messages, traces and feedback (SQLite)
     app.state.store = Store(os.getenv("RAG_DB_PATH", "data/rag.db"))
+    ghosts = app.state.store.prune_empty_sessions()
+    if ghosts:
+        print(f"🧹 Removed {ghosts} session(s) that never got a message")
     # Specialist agents (agents.json) and their description embeddings for routing
     app.state.agents = load_agents()
     specialists = [a for a in app.state.agents.values() if a.id != GENERAL]

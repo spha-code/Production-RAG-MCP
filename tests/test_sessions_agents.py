@@ -115,6 +115,20 @@ def test_feedback_is_attached_to_the_trace(client, mock_llm, admin_key):
     assert client.get(f"/admin/traces/{tid}", headers=ADMIN).json()["feedback"][0]["comment"] == "wrong"
 
 
+def test_sessions_interrupted_before_a_message_are_pruned(client, mock_llm):
+    """A restart mid-request can leave a session with no turns; it is not a conversation."""
+    from backend.app import app
+
+    store = app.state.store
+    store.ensure_session("ghost-session", title="never answered")
+    assert any(s["id"] == "ghost-session" for s in store.list_sessions())
+
+    sid = client.post("/chat", json={"query": "Hello there, how are you?"}).json()["session_id"]
+    assert store.prune_empty_sessions() == 1
+    assert not any(s["id"] == "ghost-session" for s in store.list_sessions())
+    assert any(s["id"] == sid for s in store.list_sessions())   # the real session survives
+
+
 # ---------- agents ----------
 def test_router_sends_questions_to_the_right_specialist(client, mock_llm):
     corpus(client)
