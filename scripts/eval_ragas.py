@@ -62,21 +62,30 @@ async def with_retry(factory, attempts: int = 6, base_delay: float = 10.0):
 
 
 def build_judge(model: str):
-    """Return (openai_client, ragas judge llm) using Gemini's OpenAI-compatible API."""
-    from openai import OpenAI
+    """Return (ragas judge llm, async client) using Gemini's OpenAI-compatible API."""
+    from openai import AsyncOpenAI, OpenAI
     from ragas.llms import llm_factory
 
     load_dotenv(REPO_ROOT / ".env")
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         sys.exit("GEMINI_API_KEY is not set — check .env")
+    base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
     client = OpenAI(
         api_key=api_key,
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        base_url=base_url,
         max_retries=4,
         timeout=120.0,
     )
-    return client, llm_factory(model, provider="openai", client=client)
+    # AnswerRelevancy embeds statements via aembed_text(), which ragas rejects
+    # for a synchronous client — embeddings get their own async client.
+    async_client = AsyncOpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        max_retries=4,
+        timeout=120.0,
+    )
+    return llm_factory(model, provider="openai", client=client), async_client
 
 
 def build_metrics(judge, embeddings, names: list[str]):
@@ -177,10 +186,10 @@ def main():
         dataset_path = REPO_ROOT / dataset_path
     samples = load_dataset(dataset_path)
 
-    client, judge = build_judge(args.model)
+    judge, async_client = build_judge(args.model)
     from ragas.embeddings import OpenAIEmbeddings
 
-    embeddings = OpenAIEmbeddings(client=client, model="gemini-embedding-001")
+    embeddings = OpenAIEmbeddings(client=async_client, model="gemini-embedding-001")
     metrics = build_metrics(judge, embeddings, names)
 
     print(f"Backend : {args.backend}")
