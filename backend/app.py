@@ -13,8 +13,9 @@ import re
 import numpy as np
 
 # Module-style imports for Docker compatibility
-from backend.gemini_llm import (ask_llm, build_prompt, is_fallback_answer, last_call, llm_provider,
-                                retrieval_mode, rewrite_query, select_chunks, stream_llm)
+from backend.gemini_llm import (ask_llm, build_prompt, is_fallback_answer, is_llm_error, last_call,
+                                LLMError, llm_provider, retrieval_mode, rewrite_query, select_chunks,
+                                stream_llm)
 import queue
 import threading
 from fastapi.responses import StreamingResponse
@@ -685,9 +686,13 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
             answer = "".join(pieces)
         s.output = {"answer": answer, "model": last_call.get("model"), "provider": last_call.get("provider"),
                     "streamed": on_token is not None}
-        failed = not isinstance(answer, str) or answer.startswith("❌")
+        failed = is_llm_error(answer)
         if failed:
-            s.status, s.error = "error", str(answer)[:300]
+            # Raising hands the request to run_chat's error path, which returns
+            # a friendly mode="error" answer and saves the trace. The provider's
+            # raw error string (e.g. "❌ API error 503: …") must never be
+            # returned as a normal answer: it would be cached and scored as one.
+            raise LLMError(str(answer)[:300])
 
     # Never cache fallback answers: a wrong "I don't know" would be replayed
     # for similar questions even after the retrieval improves.

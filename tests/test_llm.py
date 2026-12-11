@@ -30,6 +30,14 @@ def test_local_provider_unreachable_returns_a_clear_error(monkeypatch):
         assert ask_llm("hi there friend").startswith("❌ Local LLM unreachable")
 
 
+def test_is_llm_error_flags_error_strings_but_not_real_answers():
+    assert gemini_llm.is_llm_error("❌ API error 503: busy")
+    assert gemini_llm.is_llm_error("LLM not configured (GEMINI_API_KEY missing).")
+    assert gemini_llm.is_llm_error("")
+    assert gemini_llm.is_llm_error(None)
+    assert not gemini_llm.is_llm_error("Paris is the capital of France.")
+
+
 def test_rag_prompt_numbers_excerpts_and_treats_them_as_data():
     prompt, rag = build_prompt("rosuvastatin dose", ["Take 5 mg of rosuvastatin daily for the recommended dose."],
                                labels=["crestor.pdf, p. 3"], instructions="You are a pharmacology assistant.")

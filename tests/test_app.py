@@ -70,9 +70,20 @@ def test_chat_use_cache_false_skips_the_cache(client, mock_llm):
 
 def test_chat_errors_are_not_cached(client, mock_llm):
     mock_llm.return_value = "❌ API error 503: busy"
-    client.post("/chat", json={"query": "What is the capital of France?"})
-    client.post("/chat", json={"query": "What is the capital of France?"})
+    first = client.post("/chat", json={"query": "What is the capital of France?"})
+    second = client.post("/chat", json={"query": "What is the capital of France?"})
+    assert first.json()["mode"] == second.json()["mode"] == "error"
     assert mock_llm.call_count == 2
+
+
+def test_chat_error_strings_become_a_friendly_error_response(client, mock_llm):
+    """A provider error is a failed request, not an answer to score or cache."""
+    mock_llm.return_value = "❌ API error 503: busy"
+    data = client.post("/chat", json={"query": "What is the capital of France?"}).json()
+
+    assert data["mode"] == "error"
+    assert data["answer"].startswith("💬")
+    assert "❌" not in data["answer"]
 
 
 def test_a_cached_refusal_from_an_older_version_is_not_replayed(client, mock_llm):
