@@ -7,5 +7,8 @@
   "original_path": "documents/27fa86a1-9f07-4f32-af65-9f6c8eb50525/original.txt",
   "total_chunks": 1,
   "text_hash": "38e3d52359ac9762aead2ede1d23faff",
-  "custom_metadata": {}
+  "custom_metadata": {},
+  "chunker_version": 3,
+  "title": "This is a test document about Paracetamol dosage. It should be chunked correctly.",
+  "preview": "This is a test document about Paracetamol dosage. It should be chunked correctly."
 }

@@ -17,6 +17,7 @@ import chardet
 
 from backend import semantic_cache
 from backend import security
+from backend.agents import agent_of_document
 from fastapi import Depends
 from fastapi.concurrency import run_in_threadpool
 from backend.chunking import CHUNKER_VERSION, chunk_document
@@ -104,12 +105,91 @@ def process_document(file_path: str, filename: str, file_type: str,
         "chunks": chunks,
         "chunk_metas": [chunk_metadata(c) for c in pieces],
         "chunker_version": CHUNKER_VERSION,
+        # Display metadata: real title, opening snippet, section, page count.
+        "title": pdf_meta_title(file_path) if file_type == "pdf" else None,
+        "preview": preview_snippet(text),
+        "section": (pieces[0].get("section") if pieces else None) or None,
+        "page_count": len(pages) if file_type == "pdf" else None,
     }
 
 
 def chunk_metadata(piece: Dict[str, Any]) -> Dict[str, Any]:
     """Per-chunk Chroma metadata (Chroma rejects None values, so they are left out)."""
     return {k: piece[k] for k in ("section", "page_start", "page_end") if piece.get(k) not in (None, "")}
+
+# ------------------------------------------------------------------
+# Title / snippet enrichment (what the UI shows instead of the filename)
+# ------------------------------------------------------------------
+PREVIEW_CHARS = 180
+
+def clean_text(text: str) -> str:
+    return " ".join(text.split())
+
+def preview_snippet(text: str) -> str:
+    """First ~PREVIEW_CHARS characters, whitespace flattened."""
+    snippet = clean_text(text)[:PREVIEW_CHARS]
+    return snippet + ("…" if len(text) > PREVIEW_CHARS else "")
+
+def pdf_meta_title(file_path: str) -> str | None:
+    """The title embedded in the PDF metadata, if any.
+
+    Too-short values ("label", "Pharmacological") are junk from sloppy
+    producers, so anything under 10 characters is ignored.
+    """
+    try:
+        info = PdfReader(file_path).metadata or {}
+        title = clean_text(str(info.get("/Title") or ""))
+        return title if len(title) >= 10 else None
+    except Exception:
+        return None
+
+def first_heading(text: str) -> str | None:
+    """First markdown heading line, if any."""
+    for line in text.splitlines():
+        if line.strip().startswith("#"):
+            return clean_text(line.lstrip("#").strip()) or None
+    return None
+
+def guess_title(text: str, file_type: str) -> str:
+    """Human title of a document: metadata/heading first, first line as fallback."""
+    if file_type == "md":
+        heading = first_heading(text)
+        if heading:
+            return heading[:120]
+    for line in text.splitlines():
+        candidate = clean_text(line)
+        if len(candidate) >= 15:      # skip page numbers / stray marks
+            return candidate[:120]
+    return clean_text(text)[:120] or "Untitled"
+
+def enrich_document_meta(doc_meta: Dict[str, Any]) -> None:
+    """Fill title/preview/section/page_count from the stored original, in place.
+
+    Called at upload time and lazily by /documents for older documents that
+    predate these fields. Never raises: the library must load even if the
+    original file is gone or unreadable.
+    """
+    if doc_meta.get("title") and doc_meta.get("preview"):
+        return
+    path_value = doc_meta.get("original_path")
+    if not path_value or not Path(path_value).exists():
+        return
+    file_type = doc_meta.get("file_type") or Path(path_value).suffix[1:]
+    try:
+        text = extract_text(str(path_value), file_type)
+    except Exception:
+        return
+    if not text.strip():
+        return
+    doc_meta.setdefault("title", pdf_meta_title(path_value) if file_type == "pdf" else None)
+    if not doc_meta.get("title"):
+        doc_meta["title"] = guess_title(text, file_type)
+    doc_meta.setdefault("preview", preview_snippet(text))
+    if file_type == "pdf":
+        try:
+            doc_meta.setdefault("page_count", len(PdfReader(path_value).pages))
+        except Exception:
+            pass
 
 # ------------------------------------------------------------------
 # ChromaDB Storage Helpers
@@ -126,8 +206,11 @@ def store_document_chunks(fastapi_app, document_id: str, chunks: List[str], meta
     custom_meta = metadata.pop("custom_metadata", {})
 
     # Merge them into a single flat dict. doc_id/file match what startup
-    # re-indexing writes and what /chat filters on.
-    flat_metadata = {**metadata, **custom_meta, "doc_id": document_id, "file": metadata.get("filename", "")}
+    # re-indexing writes and what /chat filters on. None values are dropped
+    # (e.g. page_count of a text file) because Chroma rejects them.
+    flat_metadata = {k: v for k, v in {**metadata, **custom_meta,
+                     "doc_id": document_id, "file": metadata.get("filename", "")}.items()
+                     if v is not None}
 
     ids = [f"{document_id}_{i}" for i in range(len(chunks))]
     embs = fastapi_app.state.encoder.encode(chunks).tolist()
@@ -234,7 +317,12 @@ async def upload_document(
         "total_chunks": result["total_chunks"],
         "text_hash": result["text_hash"],
         "chunker_version": result["chunker_version"],
-        "custom_metadata": custom
+        "custom_metadata": custom,
+        # What the library shows: real title, opening snippet, first section, page count.
+        "title": result["title"],
+        "preview": result["preview"],
+        "section": result["section"],
+        "page_count": result["page_count"],
     }
     
     documents_metadata[doc_id] = doc_meta
@@ -255,8 +343,20 @@ async def upload_document(
     }
 
 @router.get("/documents")
-def list_documents():
-    return {"total_documents": len(documents_metadata), "documents": list(documents_metadata.values())}
+def list_documents(request: Request):
+    agents = getattr(request.app.state, "agents", None)
+    docs = []
+    for doc_id, meta in documents_metadata.items():
+        if not meta.get("title"):
+            enrich_document_meta(meta)   # fills title/preview/page_count for older uploads
+            meta_file = Path(DOCUMENTS_DIR) / doc_id / "meta.json"
+            if meta.get("title") and meta_file.exists():
+                meta_file.write_text(json.dumps(meta, indent=2))  # persist once, not every call
+        entry = dict(meta)
+        if agents:
+            entry["agent"] = agent_of_document(meta, agents)
+        docs.append(entry)
+    return {"total_documents": len(documents_metadata), "documents": docs}
 
 @router.get("/documents/{document_id}")
 def get_document(document_id: str):

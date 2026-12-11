@@ -133,10 +133,11 @@
             </div>
 
             <div class="doc-list" id="docList">
-                <div class="doc-item">
-                    <div class="doc-info">
-                        <h4>Loading documents...</h4>
-                        <p>Please wait while we load your document library</p>
+                <div class="doc-row">
+                    <div class="doc-icon">📂</div>
+                    <div class="doc-body">
+                        <h3>Loading documents...</h3>
+                        <div class="doc-meta">Please wait while we load your document library</div>
                     </div>
                 </div>
             </div>
@@ -154,6 +155,20 @@
             <div id="systemOutput"
                 style="background: #f8f9fa; padding: 15px; border-radius: 8px; font-family: monospace; font-size: 12px; max-height: 200px; overflow-y: auto; display: none;">
                 System output will appear here...
+            </div>
+        </div>
+
+        <!-- Document preview modal -->
+        <div class="modal-overlay" id="docModal" hidden>
+            <div class="modal">
+                <div class="modal-head">
+                    <div class="modal-head-text">
+                        <h3 id="docModalTitle">Document</h3>
+                        <div class="doc-fname" id="docModalFile"></div>
+                    </div>
+                    <button class="modal-close" data-action="closeDocModal" aria-label="Close">×</button>
+                </div>
+                <pre class="modal-body" id="docModalText"></pre>
             </div>
         </div>
     </div>

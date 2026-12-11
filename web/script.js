@@ -30,14 +30,20 @@ const ACTIONS = {
     healthCheck: () => healthCheck(), quickQuestion: (q) => quickQuestion(q),
     selectFiles: (e) => selectFiles(e), selectFolder: (e) => selectFolder(e),
     toggleDebug: () => toggleDebug(), uploadTestDocument: () => uploadTestDocument(),
+    closeDocModal: () => closeDocModal(),
 };
 
 // ========== AGENTS ==========
+let agentsMap = {};    // agent id -> display name, for the library badges
+let lastDocs = [];     // last loaded document list, re-rendered when agents arrive
+
 async function loadAgents() {
     const select = document.getElementById('agentSelect');
-    if (!select) return;
     try {
         const agents = await (await fetch(`${API_BASE}/agents`)).json();
+        agentsMap = Object.fromEntries(agents.map(a => [a.id, a.name]));
+        if (lastDocs.length) renderDocumentList(lastDocs, document.getElementById('docList'));
+        if (!select) return;
         agents.filter(a => a.id !== 'general').forEach(a => {
             const opt = document.createElement('option');
             opt.value = a.id;
@@ -407,23 +413,35 @@ async function loadDocumentLibrary() {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const docs = data.documents || [];
+        lastDocs = docs;
         if (docCount) docCount.textContent = docs.length;
         renderDocumentList(docs, listEl);
     } catch (e) {
         console.error("Library load failed", e);
         if (listEl) {
-            listEl.innerHTML = `
-                <div class="doc-item">
-                    <div class="doc-info">
-                        <h4>Could not load documents</h4>
-                        <p>Check that the backend is running, then refresh the page.</p>
-                    </div>
-                </div>`;
+            listEl.textContent = '';
+            const row = document.createElement('div');
+            row.className = 'doc-row';
+            const icon = document.createElement('div');
+            icon.className = 'doc-icon';
+            icon.textContent = '⚠️';
+            const body = document.createElement('div');
+            body.className = 'doc-body';
+            const title = document.createElement('h3');
+            title.textContent = 'Could not load documents';
+            const hint = document.createElement('div');
+            hint.className = 'doc-meta';
+            hint.textContent = 'Check that the backend is running, then refresh the page.';
+            body.append(title, hint);
+            row.append(icon, body);
+            listEl.appendChild(row);
         }
     } finally {
         updateTotalChunks();
     }
 }
+
+const DOC_ICONS = { pdf: '📕', docx: '📘', txt: '📄', md: '📝', csv: '📊' };
 
 function renderDocumentList(docs, container) {
     if (!container) return;
@@ -431,44 +449,136 @@ function renderDocumentList(docs, container) {
 
     if (!docs.length) {
         const empty = document.createElement('div');
-        empty.className = 'doc-item';
-        const info = document.createElement('div');
-        info.className = 'doc-info';
-        const title = document.createElement('h4');
+        empty.className = 'doc-row';
+        const icon = document.createElement('div');
+        icon.className = 'doc-icon';
+        icon.textContent = '📂';
+        const body = document.createElement('div');
+        body.className = 'doc-body';
+        const title = document.createElement('h3');
         title.textContent = 'No documents yet';
-        const hint = document.createElement('p');
+        const hint = document.createElement('div');
+        hint.className = 'doc-meta';
         hint.textContent = 'Upload a file above to get started';
-        info.append(title, hint);
-        empty.appendChild(info);
+        body.append(title, hint);
+        empty.append(icon, body);
         container.appendChild(empty);
         return;
     }
 
     for (const doc of docs) {
-        const item = document.createElement('div');
-        item.className = 'doc-item';
+        const row = document.createElement('div');
+        row.className = 'doc-row';
 
-        const info = document.createElement('div');
-        info.className = 'doc-info';
-        const title = document.createElement('h4');
-        title.textContent = doc.filename || doc.document_id;
-        const meta = document.createElement('p');
+        const icon = document.createElement('div');
+        icon.className = 'doc-icon';
+        icon.textContent = DOC_ICONS[doc.file_type] || '📄';
+
+        const body = document.createElement('div');
+        body.className = 'doc-body';
+
+        // Real title when we could extract one; filename is the small fallback.
+        const title = document.createElement('h3');
+        title.textContent = doc.title || doc.filename || doc.document_id;
+        if (doc.title) title.title = doc.filename || '';
+        body.appendChild(title);
+
+        if (doc.title && doc.filename) {
+            const fname = document.createElement('div');
+            fname.className = 'doc-fname';
+            fname.textContent = doc.filename;
+            body.appendChild(fname);
+        }
+
+        const meta = document.createElement('div');
+        meta.className = 'doc-meta';
         const chunks = doc.total_chunks ?? 0;
-        const size = doc.file_size ? ` · ${formatBytes(doc.file_size)}` : '';
-        meta.textContent = `${chunks} chunk${chunks === 1 ? '' : 's'}${size}`;
-        info.append(title, meta);
+        const parts = [`${chunks} chunk${chunks === 1 ? '' : 's'}`];
+        if (doc.file_size) parts.push(formatBytes(doc.file_size));
+        if (doc.page_count) parts.push(`${doc.page_count} page${doc.page_count === 1 ? '' : 's'}`);
+        if (doc.upload_time) {
+            const d = new Date(doc.upload_time);
+            if (!isNaN(d)) parts.push(d.toLocaleDateString());
+        }
+        meta.textContent = parts.join(' · ');
+        body.appendChild(meta);
+
+        if (doc.preview) {
+            const snippet = document.createElement('div');
+            snippet.className = 'doc-snippet';
+            snippet.textContent = doc.preview;
+            body.appendChild(snippet);
+        }
+
+        const tags = document.createElement('div');
+        tags.className = 'doc-tags';
+        const typeBadge = document.createElement('span');
+        typeBadge.className = 'doc-badge type';
+        typeBadge.textContent = (doc.file_type || '?').toUpperCase();
+        tags.appendChild(typeBadge);
+        if (doc.section) {
+            const secBadge = document.createElement('span');
+            secBadge.className = 'doc-badge section';
+            secBadge.textContent = `📑 ${doc.section}`;
+            secBadge.title = doc.section;
+            tags.appendChild(secBadge);
+        }
+        if (doc.agent && doc.agent !== 'general') {
+            const agentBadge = document.createElement('span');
+            agentBadge.className = 'doc-badge agent';
+            agentBadge.textContent = `🤖 ${agentsMap[doc.agent] || doc.agent}`;
+            tags.appendChild(agentBadge);
+        }
+        body.appendChild(tags);
 
         const actions = document.createElement('div');
-        actions.className = 'doc-actions';
+        actions.className = 'doc-row-actions';
+        const viewBtn = document.createElement('button');
+        viewBtn.className = 'doc-btn-view';
+        viewBtn.textContent = 'View';
+        viewBtn.addEventListener('click', () => openDocPreview(doc));
         const deleteBtn = document.createElement('button');
-        deleteBtn.className = 'btn btn-small';
+        deleteBtn.className = 'doc-btn-del';
         deleteBtn.textContent = 'Delete';
         deleteBtn.addEventListener('click', () => deleteDocument(doc.document_id));
-        actions.appendChild(deleteBtn);
+        actions.append(viewBtn, deleteBtn);
 
-        item.append(info, actions);
-        container.appendChild(item);
+        row.append(icon, body, actions);
+        container.appendChild(row);
     }
+}
+
+// ========== DOCUMENT PREVIEW MODAL ==========
+const PREVIEW_LIMIT = 50000;   // chars shown in the modal before truncating
+
+async function openDocPreview(doc) {
+    const modal = document.getElementById('docModal');
+    const titleEl = document.getElementById('docModalTitle');
+    const fileEl = document.getElementById('docModalFile');
+    const textEl = document.getElementById('docModalText');
+    if (!modal || !textEl) return;
+
+    titleEl.textContent = doc.title || doc.filename || doc.document_id;
+    fileEl.textContent = doc.filename || '';
+    textEl.textContent = 'Loading…';
+    modal.hidden = false;
+
+    try {
+        const res = await fetch(`${API_BASE}/upload/documents/${encodeURIComponent(doc.document_id)}/text`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const text = data.text || '';
+        textEl.textContent = text.length > PREVIEW_LIMIT
+            ? text.slice(0, PREVIEW_LIMIT) + `\n\n… truncated at ${PREVIEW_LIMIT} characters (${text.length} total)`
+            : text;
+    } catch (e) {
+        textEl.textContent = `Could not load the document text (${e.message}).`;
+    }
+}
+
+function closeDocModal() {
+    const modal = document.getElementById('docModal');
+    if (modal) modal.hidden = true;
 }
 
 async function deleteDocument(documentId) {
