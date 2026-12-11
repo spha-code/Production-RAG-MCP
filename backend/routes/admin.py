@@ -128,6 +128,15 @@ EVAL_RESULTS = REPO_ROOT / "eval_results.json"
 EVAL_METRICS = {"faithfulness", "answer_relevancy", "context_precision", "context_recall", "factual_correctness"}
 EVAL_LOG_LIMIT = 400
 
+
+def _load_saved_results() -> dict | None:
+    """The last run's scores, so the admin page still shows them after a restart."""
+    try:
+        return json.loads(EVAL_RESULTS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 _eval = {
     "status": "idle",          # idle | running | done | error
     "started_at": None,
@@ -139,7 +148,7 @@ _eval = {
     "progress": {"done": 0, "total": None},
     "lines": [],
     "error": None,
-    "results": None,           # parsed eval_results.json of the finished run
+    "results": _load_saved_results(),   # last run from disk, replaced by a new run
     "stopped": False,
     "process": None,           # the running Popen, never serialized
 }
