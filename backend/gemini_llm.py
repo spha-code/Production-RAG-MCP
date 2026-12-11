@@ -274,6 +274,26 @@ def is_fallback_answer(text: str) -> bool:
     return any(m in t for m in FALLBACK_MARKERS)
 
 
+class LLMError(RuntimeError):
+    """The model call failed; the message holds the provider's error text."""
+
+
+LLM_ERROR_PREFIXES = ("❌", "LLM not configured")
+
+
+def is_llm_error(text) -> bool:
+    """True when the model returned an error string instead of an answer.
+
+    The chat pipeline must never hand these strings back as normal answers:
+    they are not answers, would end up in the cache and would be scored as
+    (wrong) responses by evaluation tools.
+    """
+    if not isinstance(text, str):
+        return True
+    t = text.strip()
+    return not t or t.startswith(LLM_ERROR_PREFIXES)
+
+
 def build_prompt(question: str, chunks: list[str], files: list[str] | None = None,
                  instructions: str = "", labels: list[str] | None = None) -> tuple[str, bool]:
     """System prompt for one question. Returns (prompt, rag). Exposed so traces

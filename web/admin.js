@@ -74,6 +74,9 @@ async function loadList() {
                t.output?.agent ? el('span', { class: 'pill agent' }, t.output.agent) : null,
                t.rating ? el('span', {}, t.rating > 0 ? '👍' : '👎') : null,
                el('span', {}, when(t.started_at))))));
+    } else if (tab === 'eval') {
+        list.appendChild(el('li', {}, 'Run the RAGAS evaluation on the right.'));
+        await showEval();
     } else {
         list.appendChild(el('li', {}, 'Documents are listed on the right.'));
         await showDocuments();
@@ -198,6 +201,132 @@ async function showDocuments() {
         el('table', { class: 'docs' }, el('tr', {}, el('th', {}, 'File'), el('th', {}, 'Chunks'), el('th', {}, 'Agent'), el('th', {}, 'Assign')), ...rows));
 }
 
+// ---------- evaluation (RAGAS) ----------
+const EVAL_METRICS = ['faithfulness', 'answer_relevancy', 'context_precision', 'context_recall', 'factual_correctness'];
+let evalTimer = null;
+
+function stopEvalPolling() {
+    if (evalTimer) { clearTimeout(evalTimer); evalTimer = null; }
+}
+
+async function showEval() {
+    stopEvalPolling();
+    const backendInput = el('input', { type: 'text', class: 'eval-input', value: `${window.location.origin}/api` });
+    const modelInput = el('input', { type: 'text', class: 'eval-input', value: 'gemini-flash-lite-latest' });
+    const boxes = EVAL_METRICS.map(name => {
+        const box = el('input', { type: 'checkbox', value: name });
+        box.checked = true;
+        return el('label', { class: 'eval-metric' }, box, ` ${name}`);
+    });
+    const runBtn = el('button', { id: 'evalRun', onclick: () => runEval(backendInput, modelInput, boxes) }, '▶ Run evaluation');
+    const stopBtn = el('button', { id: 'evalStop', onclick: stopEval, disabled: '' }, '■ Stop');
+
+    fill($('detail'),
+        el('h2', {}, 'RAGAS evaluation'),
+        el('p', { class: 'hint' }, 'Sends every question in scripts/eval_dataset.jsonl to the chat endpoint with the cache disabled, then scores the answers with a Gemini judge. Context metrics are skipped per sample when no sources were retrieved. Results are also saved to eval_results.json on the server.'),
+        el('div', { class: 'eval-controls' },
+            el('label', {}, 'Chat backend ', backendInput),
+            el('label', {}, 'Judge model ', modelInput)),
+        el('div', { class: 'eval-controls' }, ...boxes),
+        el('div', { class: 'eval-controls' }, runBtn, stopBtn),
+        el('div', { id: 'evalStatus', class: 'toolbar' }),
+        el('div', { id: 'evalError', hidden: '' }),
+        el('div', { id: 'evalResults' }),
+        el('h3', {}, 'Live log'),
+        el('pre', { id: 'evalLog', class: 'eval-log' }, ''));
+
+    await loadEvalStatus();
+}
+
+async function runEval(backendInput, modelInput, boxes) {
+    const metrics = boxes.map(label => label.querySelector('input')).filter(b => b.checked).map(b => b.value);
+    if (!metrics.length) { showError(new Error('Pick at least one metric.')); return; }
+    try {
+        await api('/admin/eval/run', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ backend: backendInput.value.trim(), model: modelInput.value.trim(), metrics })
+        });
+        showError(null);
+        await loadEvalStatus();
+    } catch (err) { showError(err); }
+}
+
+async function stopEval() {
+    try { await api('/admin/eval/stop', { method: 'POST' }); } catch (err) { showError(err); }
+    await loadEvalStatus();
+}
+
+async function loadEvalStatus() {
+    const data = await (await api('/admin/eval/status')).json();
+    if (!document.getElementById('evalStatus')) return;   // left the tab while waiting
+    applyEvalState(data);
+    stopEvalPolling();
+    if (data.status === 'running') evalTimer = setTimeout(loadEvalStatus, 2000);
+}
+
+function applyEvalState(s) {
+    const status = $('evalStatus');
+    if (!status) return;
+    const pills = [el('span', { class: `pill ${s.status === 'done' ? 'ok' : s.status === 'error' ? 'error' : ''}` }, s.status)];
+    if (s.elapsed_s != null) pills.push(el('span', { class: 'pill' }, `${s.elapsed_s.toFixed(1)} s`));
+    if (s.status === 'running') {
+        pills.push(el('span', { class: 'pill' }, s.progress.total ? `scoring ${s.progress.done}/${s.progress.total}` : 'starting…'));
+    }
+    if (s.model) pills.push(el('span', { class: 'pill' }, `judge: ${s.model}`));
+    if (s.backend) pills.push(el('span', { class: 'pill' }, s.backend));
+    fill(status, ...pills);
+
+    const error = $('evalError');
+    if (error) {
+        error.hidden = !s.error;
+        error.className = s.error ? 'error' : '';
+        error.textContent = s.error || '';
+    }
+    if ($('evalRun')) $('evalRun').disabled = s.status === 'running';
+    if ($('evalStop')) $('evalStop').disabled = s.status !== 'running';
+
+    fill($('evalResults'), ...renderEvalResults(s));
+    const log = $('evalLog');
+    if (log) {
+        log.textContent = (s.lines || []).slice(-160).join('\n');
+        log.scrollTop = log.scrollHeight;
+    }
+}
+
+function renderEvalResults(s) {
+    const out = [];
+    const r = s.results;
+    if (!r) return out;
+    out.push(el('p', { class: 'hint' }, `Last run ${r.timestamp ? new Date(r.timestamp).toLocaleString() : ''}` +
+        ` · judge ${r.judge_model || s.model || '-'} · ${r.dataset || ''}`));
+    const counts = {};
+    (r.results || []).forEach(sample => Object.entries(sample.scores || {}).forEach(([name, value]) => {
+        counts[name] = (counts[name] || 0) + (value == null ? 0 : 1);
+    }));
+    out.push(el('table', { class: 'docs' },
+        el('tr', {}, el('th', {}, 'Metric'), el('th', { class: 'num' }, 'Score'), el('th', { class: 'num' }, 'n')),
+        ...Object.entries(r.averages || {}).map(([name, value]) => el('tr', {},
+            el('td', {}, name),
+            el('td', { class: 'num' }, value == null ? 'n/a' : value.toFixed(3)),
+            el('td', { class: 'num' }, counts[name] ?? 0)))));
+    out.push(el('h3', {}, 'Samples'));
+    (r.results || []).forEach((sample, i) => {
+        const scores = Object.entries(sample.scores || {})
+            .map(([name, value]) => `${name}=${value == null ? 'n/a' : Number(value).toFixed(3)}`).join(' · ');
+        out.push(el('details', { class: 'eval-sample' },
+            el('summary', {}, `#${i + 1} ${sample.question}`),
+            el('div', { class: 'sub' },
+                el('span', { class: `pill ${sample.mode === 'error' ? 'error' : ''}` }, sample.mode || '?'),
+                el('span', { class: 'pill' }, `${sample.n_sources ?? 0} sources`)),
+            el('div', { class: 'sub' }, scores),
+            el('div', { class: 'eval-answer' }, sample.answer || ''),
+            sample.error ? el('div', { class: 'error' }, sample.error) : null,
+            el('details', { class: 'eval-reasons' }, el('summary', {}, 'Judge reasons'),
+                el('pre', {}, json(sample.reasons || {})))));
+    });
+    return out;
+}
+
 // ---------- routing ----------
 async function route() {
     const [kind, id] = location.hash.slice(1).split('=');
@@ -226,7 +355,7 @@ async function refresh() {
         await Promise.all([loadStats(), loadList()]);
         showError(null);
         $('keyForm').hidden = true;
-        const hint = document.querySelector('.detail-pane > .hint');
+        const hint = $('detailHint');
         if (hint && !location.hash) hint.textContent = 'Pick a session or a trace on the left.';
     }
     catch (err) {

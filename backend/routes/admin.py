@@ -7,6 +7,10 @@ never open by accident. The key is compared in constant time.
 import hmac
 import json
 import os
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -109,3 +113,147 @@ def assign_agent(request: Request, document_id: str, body: AgentAssignment):
     if meta_file.exists():
         meta_file.write_text(json.dumps(meta, indent=2))
     return {"document_id": document_id, "agent": agent_of_document(meta, request.app.state.agents)}
+
+
+# ============================================================
+# EVALUATION (RAGAS, run from the admin page)
+# ============================================================
+# The eval harness is a separate script because it needs the RAGAS judge
+# dependencies and must not block the API. It is started as a child process;
+# its output is captured live so the admin page can show progress and scores.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EVAL_SCRIPT = REPO_ROOT / "scripts" / "eval_ragas.py"
+EVAL_RESULTS = REPO_ROOT / "eval_results.json"
+
+EVAL_METRICS = {"faithfulness", "answer_relevancy", "context_precision", "context_recall", "factual_correctness"}
+EVAL_LOG_LIMIT = 400
+
+_eval = {
+    "status": "idle",          # idle | running | done | error
+    "started_at": None,
+    "finished_at": None,
+    "returncode": None,
+    "backend": None,
+    "model": None,
+    "metrics": [],
+    "progress": {"done": 0, "total": None},
+    "lines": [],
+    "error": None,
+    "results": None,           # parsed eval_results.json of the finished run
+    "stopped": False,
+    "process": None,           # the running Popen, never serialized
+}
+_eval_lock = threading.Lock()
+
+
+def _eval_snapshot() -> dict:
+    with _eval_lock:
+        state = {k: v for k, v in _eval.items() if k != "process"}
+        state["lines"] = list(_eval["lines"])
+        if _eval["started_at"]:
+            end = _eval["finished_at"] or time.time()
+            state["elapsed_s"] = round(end - _eval["started_at"], 1)
+        else:
+            state["elapsed_s"] = None
+    return state
+
+
+class EvalRequest(BaseModel):
+    backend: str = ""                                   # e.g. http://127.0.0.1:8010/api
+    model: str = "gemini-flash-lite-latest"             # RAGAS judge
+    metrics: list[str] = sorted(EVAL_METRICS)
+    k: int = 5                                          # chunks per question
+
+
+def _run_eval(proc: subprocess.Popen) -> None:
+    """Drain the eval output into the shared state, then load its results file."""
+    import re
+
+    try:
+        for line in proc.stdout:
+            line = line.rstrip()
+            with _eval_lock:
+                _eval["lines"].append(line)
+                del _eval["lines"][:-EVAL_LOG_LIMIT]
+                m = re.match(r"\[(\d+)/(\d+)\]", line)
+                if m:
+                    _eval["progress"] = {"done": int(m.group(1)), "total": int(m.group(2))}
+
+        code = proc.wait()
+        with _eval_lock:
+            _eval["returncode"] = code
+            _eval["finished_at"] = time.time()
+            stopped = _eval["stopped"]
+
+        if stopped:
+            status, error, results = "error", "stopped by admin", None
+        elif code == 0:
+            results = json.loads(EVAL_RESULTS.read_text(encoding="utf-8"))
+            status, error = "done", None
+        else:
+            status, error, results = "error", f"evaluation exited with code {code}", None
+
+        with _eval_lock:
+            _eval.update(status=status, error=error, results=results)
+    except Exception as exc:                       # a broken run must not kill the API
+        with _eval_lock:
+            _eval.update(status="error", error=f"{type(exc).__name__}: {exc}", finished_at=time.time())
+    finally:
+        with _eval_lock:
+            _eval["process"] = None
+
+
+@router.post("/eval/run")
+def start_eval(req: EvalRequest):
+    if req.backend and not req.backend.startswith(("http://", "https://")):
+        raise HTTPException(400, "backend must be an http(s) URL")
+    if not req.model.strip():
+        raise HTTPException(400, "Judge model must not be empty")
+    unknown = set(req.metrics) - EVAL_METRICS
+    if unknown:
+        raise HTTPException(400, f"Unknown metrics: {', '.join(sorted(unknown))}")
+    if not req.metrics:
+        raise HTTPException(400, "Pick at least one metric")
+
+    with _eval_lock:
+        if _eval["status"] == "running":
+            raise HTTPException(409, "An evaluation is already running")
+        _eval.update(status="running", started_at=time.time(), finished_at=None, returncode=None,
+                     backend=req.backend or None, model=req.model, metrics=list(req.metrics),
+                     progress={"done": 0, "total": None}, lines=[], error=None, results=None,
+                     stopped=False)
+
+    argv = [sys.executable, "-u", str(EVAL_SCRIPT),
+            "--model", req.model, "--metrics", ",".join(req.metrics),
+            "--k", str(max(1, min(req.k, 10))), "--out", str(EVAL_RESULTS)]
+    if req.backend:
+        argv += ["--backend", req.backend]
+    try:
+        proc = subprocess.Popen(argv, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace",
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    except Exception as exc:
+        with _eval_lock:
+            _eval.update(status="error", error=f"{type(exc).__name__}: {exc}", finished_at=time.time())
+        raise HTTPException(500, f"Could not start the evaluation: {exc}")
+    with _eval_lock:
+        _eval["process"] = proc
+    threading.Thread(target=_run_eval, args=(proc,), daemon=True).start()
+    return _eval_snapshot()
+
+
+@router.post("/eval/stop")
+def stop_eval():
+    with _eval_lock:
+        proc = _eval["process"]
+        if _eval["status"] != "running" or proc is None:
+            raise HTTPException(409, "No evaluation is running")
+        _eval["stopped"] = True
+    proc.terminate()
+    return {"status": "stopping"}
+
+
+@router.get("/eval/status")
+def eval_status():
+    """Current or last evaluation: status, progress, log tail and scores."""
+    return _eval_snapshot()

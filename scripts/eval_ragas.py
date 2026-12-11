@@ -37,7 +37,13 @@ RETRYABLE_HINTS = (
 )
 
 
+class BackendChatError(RuntimeError):
+    """The backend returned an error instead of an answer (HTTP 200 + mode="error")."""
+
+
 def is_retryable(exc: BaseException) -> bool:
+    if isinstance(exc, BackendChatError):
+        return True
     text = f"{type(exc).__name__}: {exc}".lower()
     return any(hint in text for hint in RETRYABLE_HINTS)
 
@@ -111,7 +117,13 @@ def ask_chat(backend: str, query: str, k: int, timeout: float) -> dict:
     url = backend.rstrip("/") + "/chat"
     res = requests.post(url, json={"query": query, "k": k, "use_cache": False}, timeout=timeout)
     res.raise_for_status()
-    return res.json()
+    data = res.json()
+    answer = str(data.get("answer") or "")
+    if data.get("mode") == "error" or answer.startswith("❌"):
+        # Never score an error message as if it were an answer: it would look
+        # like a wrong answer instead of the backend failure it really is.
+        raise BackendChatError(f"backend error answer: {answer!r}")
+    return data
 
 
 def clean(value):
@@ -168,7 +180,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--backend", default="http://127.0.0.1:8010/api", help="backend base URL (…/api)")
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET), help="JSONL file with question + ground_truth")
-    parser.add_argument("--model", default="gemini-flash-latest", help="judge model for RAGAS")
+    parser.add_argument("--model", default="gemini-flash-lite-latest", help="judge model for RAGAS")
     parser.add_argument("--k", type=int, default=5, help="chunks the chat endpoint should retrieve")
     parser.add_argument("--metrics", default=",".join(CONTEXT_METRICS | {"answer_relevancy", "factual_correctness"}),
                         help="comma-separated metric names (default: all)")
@@ -204,9 +216,23 @@ def main():
             reference = sample["ground_truth"]
             print(f"[{i}/{len(samples)}] {question}", flush=True)
             try:
-                chat = ask_chat(args.backend, question, args.k, args.timeout)
+                chat = await with_retry(
+                    lambda: asyncio.to_thread(ask_chat, args.backend, question, args.k, args.timeout))
             except requests.RequestException as exc:
                 sys.exit(f"Chat request failed for {question!r}: {exc}")
+            except BackendChatError as exc:
+                print(f"       backend error after retries: {exc}", flush=True)
+                results.append({
+                    "question": question,
+                    "ground_truth": reference,
+                    "mode": "error",
+                    "answer": str(exc),
+                    "n_sources": 0,
+                    "scores": {n: None for n in names},
+                    "reasons": {n: str(exc) for n in names},
+                    "error": str(exc),
+                })
+                continue
             answer = chat.get("answer", "")
             contexts = [s["chunk"] for s in chat.get("sources", [])]
             scores = await score_sample(metrics, question, answer, contexts, reference)
