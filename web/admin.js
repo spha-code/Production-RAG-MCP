@@ -26,6 +26,12 @@ const when = (ts) => ts ? new Date(ts * 1000).toLocaleString() : '';
 const ms = (v) => v == null ? '' : v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${Math.round(v)} ms`;
 const json = (v) => JSON.stringify(v, null, 2);
 
+// Keep the selected session/trace highlighted in the left list, also after a refresh.
+function markActive() {
+    const id = (location.hash.slice(1).split('=')[1] || '');
+    document.querySelectorAll('#list li[data-id]').forEach(li => li.classList.toggle('active', li.dataset.id === id));
+}
+
 async function api(path, options = {}) {
     const res = await fetch(API + path, { ...options, headers: { 'X-Admin-Key': key(), ...(options.headers || {}) } });
     if (!res.ok) {
@@ -59,7 +65,7 @@ async function loadList() {
         const q = encodeURIComponent($('search').value.trim());
         const sessions = await (await api(`/admin/sessions?limit=200&search=${q}`)).json();
         if (!sessions.length) list.appendChild(el('li', {}, 'No sessions yet.'));
-        sessions.forEach(s => list.appendChild(el('li', { onclick: () => { location.hash = `session=${s.id}`; } },
+        sessions.forEach(s => list.appendChild(el('li', { 'data-id': s.id, onclick: () => { location.hash = `session=${s.id}`; } },
             el('div', { class: 'title' }, s.title || '(untitled)'),
             el('div', { class: 'sub' }, el('span', {}, when(s.updated_at)), el('span', {}, `${s.messages} msgs`),
                s.agent ? el('span', { class: 'pill agent' }, s.agent) : null))));
@@ -67,7 +73,7 @@ async function loadList() {
         const status = $('errorsOnly').checked ? '&status=error' : '';
         const traces = await (await api(`/admin/traces?limit=200${status}`)).json();
         if (!traces.length) list.appendChild(el('li', {}, 'No traces.'));
-        traces.forEach(t => list.appendChild(el('li', { onclick: () => { location.hash = `trace=${t.id}`; } },
+        traces.forEach(t => list.appendChild(el('li', { 'data-id': t.id, onclick: () => { location.hash = `trace=${t.id}`; } },
             el('div', { class: 'title' }, t.input?.query || t.name),
             el('div', { class: 'sub' },
                el('span', { class: `pill ${t.status}` }, t.status), el('span', {}, ms(t.duration_ms)),
@@ -81,6 +87,7 @@ async function loadList() {
         list.appendChild(el('li', {}, 'Documents are listed on the right.'));
         await showDocuments();
     }
+    markActive();
 }
 
 // ---------- session detail ----------
@@ -118,23 +125,62 @@ async function deleteSession(id) {
 }
 
 // ---------- trace detail (waterfall) ----------
+// Colour families: routing, retrieval, generation, cache and setup read differently
+// at a glance, so a slow step is easy to find.
+const SPAN_KIND = {
+    route: 'route',
+    retrieve: 'retrieval', vector_search: 'retrieval', keyword_search: 'retrieval',
+    rrf_merge: 'retrieval', rerank: 'retrieval',
+    build_prompt: 'llm', llm: 'llm', library_answer: 'llm', overview_answer: 'llm',
+    rewrite_query: 'llm',
+    cache_lookup: 'cache', cache_save: 'cache',
+};
+const KIND_LABEL = { route: 'Routing', retrieval: 'Retrieval', llm: 'Generation', cache: 'Cache', setup: 'Setup' };
+const spanKind = (name) => SPAN_KIND[name] || 'setup';
+
 async function showTrace(id) {
     const t = await (await api(`/admin/traces/${encodeURIComponent(id)}`)).json();
     const total = Math.max(t.duration_ms, 1);
     const depth = {};
     t.spans.forEach(s => { depth[s.id] = s.parent_id == null ? 0 : (depth[s.parent_id] ?? 0) + 1; });
 
-    const waterfall = el('div', { class: 'waterfall' });
+    const slowest = t.spans.reduce((a, s) => (s.duration_ms > a.duration_ms ? s : a), t.spans[0] || { duration_ms: 0 });
+    const failed = t.spans.filter(s => s.status === 'error').length;
+    const kinds = [...new Set(t.spans.map(s => spanKind(s.name)))];
+    const legend = el('div', { class: 'wf-legend' },
+        ...kinds.map(k => el('span', { class: `wf-key kind-${k}` }, el('i'), KIND_LABEL[k])));
+
+    const scale = el('div', { class: 'wf-scale' },
+        el('span', { style: 'left:0' }, '0'),
+        el('span', { style: 'left:25%' }, '25%'),
+        el('span', { style: 'left:50%' }, '50%'),
+        el('span', { style: 'left:75%' }, '75%'),
+        el('span', { class: 'end', style: 'right:0' }, ms(total)));
+    const waterfall = el('div', { class: 'waterfall' },
+        el('div', { class: 'wf-head' },
+            el('span', { class: 'wf-title' }, '⏱ Timeline'),
+            el('span', { class: 'wf-meta' },
+                `${t.spans.length} steps · total ${ms(t.duration_ms)}` +
+                (slowest.name ? ` · slowest ${slowest.name} (${ms(slowest.duration_ms)})` : '') +
+                (failed ? ` · ${failed} failed` : '')),
+            legend),
+        el('div', { class: 'wf-axis' },
+            el('span', {}), el('span', { class: 'wf-axis-name' }, 'Step'), scale, el('span', {})));
+
     let open = null;
     t.spans.forEach(s => {
         const offset = Math.max(0, (s.started_at - t.started_at) * 1000);
         const bar = el('div', { class: 'bar' });
         bar.style.left = `${Math.min(99, (offset / total) * 100)}%`;
-        bar.style.width = `${Math.max(0.3, (s.duration_ms / total) * 100)}%`;
-        const name = el('div', { class: 'name' }, `${'  '.repeat(depth[s.id])}${depth[s.id] ? '└ ' : ''}${s.name}`);
-        name.style.paddingLeft = `${depth[s.id] * 14}px`;
-        const row = el('div', { class: `span-row ${s.status === 'error' ? 'err' : ''}` },
-            name, el('div', { class: 'track' }, bar), el('div', { class: 'ms' }, ms(s.duration_ms)));
+        bar.style.width = `${Math.max(0.4, (s.duration_ms / total) * 100)}%`;
+        const kind = spanKind(s.name);
+        const name = el('div', { class: 'name' }, el('i', { class: 'dot' }), `${depth[s.id] ? '└ ' : ''}${s.name}`,
+            s === slowest ? el('span', { class: 'wf-slow' }, 'slowest') : null);
+        name.style.paddingLeft = `${depth[s.id] * 16}px`;
+        const row = el('div', { class: `span-row kind-${kind}${s.status === 'error' ? ' err' : ''}`,
+                                title: `${s.name} · ${ms(s.duration_ms)}` },
+            el('span', { class: 'chev' }, '▸'), name, el('div', { class: 'track' }, bar),
+            el('div', { class: 'ms' }, ms(s.duration_ms)));
         const panel = el('div', { class: 'span-detail' },
             s.error ? el('div', { class: 'error' }, s.error) : null,
             el('h4', {}, 'Input'), el('pre', {}, json(s.input)),
@@ -144,6 +190,10 @@ async function showTrace(id) {
             if (open && open !== panel) { open.hidden = true; open.previousSibling.classList.remove('active'); }
             panel.hidden = !panel.hidden;
             row.classList.toggle('active', !panel.hidden);
+            if (!panel.hidden && panel.animate) {
+                panel.animate([{ opacity: 0, transform: 'translateY(-4px)' }, { opacity: 1, transform: 'none' }],
+                              { duration: 150, easing: 'ease-out' });
+            }
             open = panel.hidden ? null : panel;
         });
         waterfall.append(row, panel);
@@ -161,7 +211,7 @@ async function showTrace(id) {
             t.meta?.llm_provider ? el('span', { class: 'pill' }, `llm: ${t.meta.llm_provider}`) : null,
             t.session_id ? el('button', { onclick: () => { location.hash = `session=${t.session_id}`; } }, '↩ session') : null),
         t.error ? el('div', { class: 'error' }, t.error) : null,
-        el('h3', {}, 'Answer'), el('pre', {}, out.answer || ''),
+        out.answer ? el('div', {}, el('h3', {}, 'Answer'), el('pre', {}, out.answer)) : null,
         (out.sources || []).length ? el('div', {}, el('h3', {}, 'Sources'),
             el('ol', {}, ...out.sources.map(s => el('li', {},
                 `${s.file || s.doc_id}${s.page_start != null ? `, p. ${s.page_start}${s.page_end && s.page_end !== s.page_start ? '-' + s.page_end : ''}` : ''}` +
@@ -330,6 +380,7 @@ function renderEvalResults(s) {
 // ---------- routing ----------
 async function route() {
     const [kind, id] = location.hash.slice(1).split('=');
+    markActive();
     try {
         if (kind === 'trace' && id) await showTrace(id);
         else if (kind === 'session' && id) await showSession(id);
@@ -346,11 +397,16 @@ function showKeyForm(msg) {
     showError(msg ? new Error(msg) : null);
 }
 
+let refreshing = false;   // an auto-refresh must not pile up requests
+let refreshAgain = false; // ...but a tab switch during one must still repaint
+
 async function refresh() {
+    if (refreshing) { refreshAgain = true; return; }
     if (!key()) {
         showKeyForm('Enter the admin key (ADMIN_API_KEY from the backend .env).');
         return;
     }
+    refreshing = true;
     try {
         await Promise.all([loadStats(), loadList()]);
         showError(null);
@@ -366,6 +422,10 @@ async function refresh() {
             return;
         }
         showError(err);
+    }
+    finally {
+        refreshing = false;
+        if (refreshAgain) { refreshAgain = false; refresh(); }
     }
 }
 
@@ -385,5 +445,12 @@ $('refreshBtn').addEventListener('click', refresh);
 $('search').addEventListener('input', () => { clearTimeout(window._t); window._t = setTimeout(refresh, 300); });
 $('errorsOnly').addEventListener('change', refresh);
 window.addEventListener('hashchange', route);
+
+// New chats should appear without pressing Refresh. Only the list tabs poll:
+// the Evaluation tab polls its own (slower) status.
+setInterval(() => {
+    if (document.visibilityState !== 'visible' || !$('keyForm').hidden) return;
+    if (tab === 'sessions' || tab === 'traces') refresh();
+}, 10000);
 
 refresh().then(route);

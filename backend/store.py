@@ -114,6 +114,13 @@ class Store:
         self._run("DELETE FROM traces WHERE session_id = ?", (session_id,))
         return bool(self._run("DELETE FROM sessions WHERE id = ? RETURNING id", (session_id,)))
 
+    def prune_empty_sessions(self) -> int:
+        """Delete sessions that never got a message or a trace (e.g. a restart mid-request)."""
+        rows = self._run(
+            "DELETE FROM sessions WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id) "
+            "AND NOT EXISTS (SELECT 1 FROM traces t WHERE t.session_id = sessions.id) RETURNING id")
+        return len(rows)
+
     # ---------- messages ----------
     def add_message(self, session_id: str, role: str, content: str, trace_id: str | None = None):
         self._run("INSERT INTO messages (session_id, role, content, trace_id, created_at) VALUES (?, ?, ?, ?, ?)",
