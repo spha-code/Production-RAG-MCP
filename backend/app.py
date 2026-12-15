@@ -14,12 +14,12 @@ import numpy as np
 
 # Module-style imports for Docker compatibility
 from backend.gemini_llm import (ask_llm, build_prompt, is_fallback_answer, is_llm_error, last_call,
-                                LLMError, llm_provider, retrieval_mode, rewrite_query, select_chunks,
-                                stream_llm)
+                                LLMError, llm_provider, needs_rewrite, retrieval_mode, rewrite_query,
+                                select_chunks, stream_llm)
 import queue
 import threading
 from fastapi.responses import StreamingResponse
-from backend import reranker, semantic_cache
+from backend import reranker, semantic_cache, web_search
 from backend.agents import GENERAL, documents_of, load_agents, route
 from backend.store import Store
 from backend.tracing import NoTrace, Trace
@@ -54,6 +54,12 @@ def rerank_enabled() -> bool:
 # applies with the reranker on, which provides the relevance cutoff.
 def hybrid_enabled() -> bool:
     return _flag("HYBRID_ENABLED")
+
+
+# Web search switch: WEB_SEARCH_ENABLED=false answers general questions from
+# the model alone, with no DuckDuckGo lookup (backend/web_search.py).
+def web_search_enabled() -> bool:
+    return _flag("WEB_SEARCH_ENABLED")
 
 # Questions about the collection itself ("which documents do you have?") are
 # answered from the document list, not from RAG: the chunks can't know which
@@ -148,7 +154,8 @@ class ChatRequest(BaseModel):
 class Source(BaseModel):
     n: int | None = None           # citation number used in the answer, e.g. [1]
     doc_id: str
-    file: str = ""
+    file: str = ""                 # filename, or page title for a web result
+    url: str = ""                  # web results only
     chunk: str
     distance: float | None = None  # vector-search distance (lower = closer)
     score: float | None = None     # cross-encoder relevance (higher = better)
@@ -158,7 +165,7 @@ class Source(BaseModel):
 
 class ChatResponse(BaseModel):
     answer: str
-    mode: str = "general"          # "rag", "library" (document list), "overview" (capabilities), or "general"
+    mode: str = "general"          # "rag", "web" (live search), "library" (document list), "overview" (capabilities), or "general"
     sources: list[Source] = []     # the chunks the model was given, numbered as cited
     cached: bool = False           # answer replayed from the semantic cache
     agent: str = GENERAL           # the specialist agent that answered
@@ -575,7 +582,8 @@ def run_chat(req: ChatRequest, on_token=None) -> ChatResponse:
     trace = Trace("chat", session_id, input={"query": req.query, "k": req.k, "agent": req.agent,
                                              "use_cache": req.use_cache})
     trace.meta = {"llm_provider": llm_provider(), "rerank": rerank_enabled(),
-                  "hybrid": rerank_enabled() and hybrid_enabled()}
+                  "hybrid": rerank_enabled() and hybrid_enabled(),
+                  "web_search": web_search_enabled()}
     try:
         resp = answer_question(req, session_id, trace, on_token)
         trace.finish(output={"answer": resp.answer, "mode": resp.mode, "agent": resp.agent,
@@ -624,6 +632,12 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
             query = rewrite_query(history, query)
             s.output = {"standalone": query, "changed": query != req.query.strip()}
     rewritten = query if query != req.query.strip() else None
+    web_query = query
+    if history and rewritten is None and needs_rewrite(query):
+        # The rewrite call failed or timed out on a follow-up ("what about
+        # tomorrow?"): searching that fragment alone returns junk, so anchor
+        # the web query to the previous user turn.
+        web_query = f"{history[-1]['user']} {query}"
 
     k = max(1, min(req.k, 5))
     with trace.span("embed_query", input={"model": "all-MiniLM-L6-v2"}) as s:
@@ -651,6 +665,22 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
     chunks = [h["chunk"] for h in hits]
     mode = retrieval_mode(query, chunks)
 
+    # No relevant document excerpt: look the question up on the web and feed the
+    # snippets to the LLM as numbered context. Provider-agnostic — the same
+    # context goes to Gemini, the local model, or any future provider. The
+    # mode becomes "web", so a cached "general" answer from before is not
+    # replayed and the web answer itself is never cached (results go stale).
+    web_results = []
+    if mode == "general" and web_search_enabled() and web_search.should_search(query):
+        with trace.span("web_search", input={"query": web_query, "engine": "duckduckgo",
+                                             "k": web_search.MAX_RESULTS}) as s:
+            web_results = web_search.search(web_query)
+            s.output = {"count": len(web_results),
+                        "results": [{"title": r["title"], "url": r["url"], "snippet": r["snippet"][:200]}
+                                    for r in web_results]}
+        if web_results:
+            mode = "web"
+
     # Semantic cache: reuse the answer to a question with the same meaning.
     use_cache = req.use_cache and not req.agent
     if use_cache:
@@ -660,7 +690,8 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
             # questions, and a stale "I don't know" must not shadow that.
             # Also never replay across modes: a "general knowledge" answer
             # cached before a covering document was uploaded must not hide the
-            # grounded answer retrieval can now produce (and vice versa).
+            # grounded answer retrieval can now produce (and vice versa), and
+            # a web answer must not be replaced by an older non-web one.
             replay = (cached is not None and cached["mode"] == mode
                       and not is_fallback_answer(cached["answer"]))
             s.output = {"hit": cached is not None, "replayed": replay, "mode": mode}
@@ -669,30 +700,39 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
                                 sources=[Source(**src) for src in cached["sources"]],
                                 rewritten_query=rewritten)
 
-    sent = select_chunks(chunks) if mode == "rag" else []
-    by_text = {h["chunk"].strip(): h for h in hits}
-    sent_hits = [by_text[c] for c in sent if c in by_text]
-    labels = [citation_label(h["meta"]) for h in sent_hits]
-    sources = [
-        Source(n=i, doc_id=str(h["meta"].get("doc_id", "")), file=str(h["meta"].get("file", "")),
-               chunk=h["chunk"][:300],
-               distance=round(float(h["distance"]), 4) if h["distance"] is not None else None,
-               score=None if h["score"] is None else round(h["score"], 3), **location(h["meta"]))
-        for i, h in enumerate(sent_hits, 1)
-    ]
+    if mode == "web":
+        prompt_chunks = [r["snippet"] or r["title"] for r in web_results]
+        labels = [f"{r['title']} — {r['url']}" for r in web_results]
+        sources = [
+            Source(n=i, doc_id="web", file=r["title"], url=r["url"], chunk=r["snippet"][:300])
+            for i, r in enumerate(web_results, 1)
+        ]
+    else:
+        sent = select_chunks(chunks) if mode == "rag" else []
+        by_text = {h["chunk"].strip(): h for h in hits}
+        sent_hits = [by_text[c] for c in sent if c in by_text]
+        labels = [citation_label(h["meta"]) for h in sent_hits]
+        prompt_chunks = [h["chunk"] for h in sent_hits]
+        sources = [
+            Source(n=i, doc_id=str(h["meta"].get("doc_id", "")), file=str(h["meta"].get("file", "")),
+                   chunk=h["chunk"][:300],
+                   distance=round(float(h["distance"]), 4) if h["distance"] is not None else None,
+                   score=None if h["score"] is None else round(h["score"], 3), **location(h["meta"]))
+            for i, h in enumerate(sent_hits, 1)
+        ]
 
-    with trace.span("build_prompt", input={"mode": mode, "excerpts": len(sent), "agent": agent_id}) as s:
-        system_prompt, _ = build_prompt(query, [h["chunk"] for h in sent_hits], labels=labels,
-                                        instructions=agent.instructions)
+    with trace.span("build_prompt", input={"mode": mode, "excerpts": len(prompt_chunks), "agent": agent_id}) as s:
+        system_prompt, _ = build_prompt(query, prompt_chunks, labels=labels,
+                                        instructions=agent.instructions, web=(mode == "web"))
         s.output = {"system_prompt": system_prompt, "history_turns": len(history)}
 
     with trace.span("llm", input={"provider": llm_provider(), "question": query}) as s:
-        llm_args = dict(labels=labels, history=history, instructions=agent.instructions)
+        llm_args = dict(labels=labels, history=history, instructions=agent.instructions, web=(mode == "web"))
         if on_token is None:
-            answer = ask_llm(query, [h["chunk"] for h in sent_hits], **llm_args)
+            answer = ask_llm(query, prompt_chunks, **llm_args)
         else:
             pieces = []
-            for piece in stream_llm(query, [h["chunk"] for h in sent_hits], **llm_args):
+            for piece in stream_llm(query, prompt_chunks, **llm_args):
                 pieces.append(piece)
                 on_token(piece)
             answer = "".join(pieces)
@@ -710,7 +750,8 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
     # for similar questions even after the retrieval improves. Grounded and
     # general answers are both cacheable: replay is mode-checked above, so a
     # general answer stops being replayed as soon as documents cover the topic.
-    if use_cache and not failed and not is_fallback_answer(answer):
+    # Web answers are not cached: search results (weather, prices, news) go stale.
+    if use_cache and mode != "web" and not failed and not is_fallback_answer(answer):
         with trace.span("cache_save"):
             semantic_cache.save(app.state.cache, emb, query, answer,
                                 {src.doc_id for src in sources if src.doc_id}, mode,
@@ -778,6 +819,7 @@ async def health_check():
         "status": "healthy",
         "rerank": rerank_enabled(),
         "hybrid": rerank_enabled() and hybrid_enabled(),
+        "web_search": web_search_enabled(),
         "llm_provider": llm_provider(),
         "chroma_count": app.state.collection.count() if hasattr(app.state, 'collection') else 0,
         "uptime": time.time() - app.state.start_time if hasattr(app.state, 'start_time') else 0

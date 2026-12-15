@@ -296,12 +296,13 @@ function addChatMessage(text, sender, mode = 'general', responseTime = null, sou
         updateChatModeIndicator(mode);
         const icon = document.createElement('span');
         icon.className = `mode-indicator mode-${mode === 'rag' || mode === 'library' ? 'doc' : 'gen'}`;
-        icon.textContent = { rag: '📄', library: '📚' }[mode] || '💬';
+        icon.textContent = { rag: '📄', library: '📚', web: '🌐' }[mode] || '💬';
         // The groundedness disclaimer lives here, not in the answer text:
         // a tooltip on a small icon instead of a sentence in every message.
         icon.title = {
             rag: 'Answered from your documents',
             library: 'From your document library',
+            web: 'Answered from web search results — not from your documents',
         }[mode] || 'General knowledge — not from your documents';
         contentDiv.appendChild(icon);
     }
@@ -358,12 +359,13 @@ function buildSources(sources, cached) {
         sources.forEach((source) => {
             const chip = document.createElement('span');
             chip.className = 'source-chip';
-            const name = source.file || source.doc_id || 'document';
+            const name = source.file || source.url || source.doc_id || 'document';
             const num = source.n ? `[${source.n}] ` : '';
             chip.textContent = `${num}${name}${pageLabel(source)}`;
             if (source.n) chip.id = `cite-${source.n}-${chatLog.length}`;
             const score = typeof source.score === 'number' ? `relevance ${source.score.toFixed(2)}\n` : '';
-            chip.title = `${source.section ? source.section + '\n' : ''}${score}${source.chunk || ''}`;
+            const url = source.url ? `${source.url}\n` : '';
+            chip.title = `${url}${source.section ? source.section + '\n' : ''}${score}${source.chunk || ''}`;
             wrap.appendChild(chip);
         });
     }
@@ -381,10 +383,11 @@ function buildSources(sources, cached) {
 function updateChatModeIndicator(mode) {
     const el = document.getElementById('chatModeIndicator');
     if (!el) return;
-    const labels = { rag: '📄 Document Mode', library: '📚 Library', general: '💬 General Mode' };
+    const labels = { rag: '📄 Document Mode', library: '📚 Library', web: '🌐 Web Mode', general: '💬 General Mode' };
     const tips = {
         rag: 'The last answer used excerpts from your documents',
         library: 'The last answer came from your document library',
+        web: 'The last answer used live web search results, not your documents',
         general: 'The last answer came from general knowledge, not your documents',
     };
     el.className = `mode-indicator ${mode === 'rag' || mode === 'library' ? 'mode-doc' : 'mode-gen'}`;
@@ -738,7 +741,7 @@ function renderWithCitations(target, text, sources) {
             const sup = document.createElement('sup');
             sup.className = 'citation';
             sup.textContent = `[${m[1]}]`;
-            sup.title = `${s.file || 'document'}${pageLabel(s)}${s.section ? ' - ' + s.section : ''}`;
+            sup.title = `${s.file || s.url || 'document'}${pageLabel(s)}${s.section ? ' - ' + s.section : ''}${s.url ? ' · ' + s.url : ''}`;
             target.appendChild(sup);
         } else {
             target.appendChild(document.createTextNode(part));

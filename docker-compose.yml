@@ -10,6 +10,8 @@ services:
       # A/B evaluation: RERANK_ENABLED=false docker compose up -d
       RERANK_ENABLED: ${RERANK_ENABLED:-true}
       HYBRID_ENABLED: ${HYBRID_ENABLED:-true}
+      # Web search for general questions: WEB_SEARCH_ENABLED=false turns it off
+      WEB_SEARCH_ENABLED: ${WEB_SEARCH_ENABLED:-true}
       # Answers: "gemini" (needs GEMINI_API_KEY) or "local" (llama-server on the host)
       LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
       LOCAL_LLM_URL: ${LOCAL_LLM_URL:-http://host.docker.internal:8081/v1}
