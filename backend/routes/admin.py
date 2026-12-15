@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 
+import requests
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -167,9 +168,54 @@ def _eval_snapshot() -> dict:
     return state
 
 
+DEFAULT_EVAL_MODEL = "gemini-flash-lite-latest"
+# Always offered in the admin dropdown, even if the live model list omits them.
+EVAL_MODEL_ALIASES = ["gemini-flash-lite-latest", "gemini-flash-latest", "gemini-pro-latest"]
+# Non-chat Gemini models (images, speech, embeddings, ...) that the judge cannot use.
+_EVAL_MODEL_EXCLUDE = ("tts", "image", "embedding", "embed", "robotics", "computer-use",
+                       "transcribe", "audio", "live", "nano-banana", "antigravity",
+                       "deep-research", "customtools", "lyria")
+_eval_models_cache = {"at": 0.0, "models": None}
+
+
+def _is_chat_model(name: str) -> bool:
+    return name.startswith("gemini-") and not any(tag in name for tag in _EVAL_MODEL_EXCLUDE)
+
+
+def _list_gemini_models() -> list[str]:
+    """Chat-capable Gemini model ids for the judge; aliases only if the API fails."""
+    key = os.getenv("GEMINI_API_KEY", "")
+    if not key:
+        return list(EVAL_MODEL_ALIASES)
+    try:
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
+                         headers={"x-goog-api-key": key}, timeout=10)
+        r.raise_for_status()
+        names = [m["name"].removeprefix("models/") for m in r.json().get("models", [])
+                 if "generateContent" in m.get("supportedGenerationMethods", [])]
+    except Exception:
+        return list(EVAL_MODEL_ALIASES)
+    rest = sorted({n for n in names if _is_chat_model(n)} - set(EVAL_MODEL_ALIASES))
+    return [*EVAL_MODEL_ALIASES, *rest]
+
+
+@router.get("/eval/models")
+def eval_models():
+    """Judge models for the admin dropdown (cached for an hour)."""
+    now = time.time()
+    with _eval_lock:
+        cached = _eval_models_cache["models"]
+        if cached and now - _eval_models_cache["at"] < 3600:
+            return {"models": cached, "default": DEFAULT_EVAL_MODEL}
+    models = _list_gemini_models()
+    with _eval_lock:
+        _eval_models_cache.update(at=now, models=models)
+    return {"models": models, "default": DEFAULT_EVAL_MODEL}
+
+
 class EvalRequest(BaseModel):
     backend: str = ""                                   # e.g. http://127.0.0.1:8010/api
-    model: str = "gemini-flash-lite-latest"             # RAGAS judge
+    model: str = DEFAULT_EVAL_MODEL                     # RAGAS judge
     metrics: list[str] = sorted(EVAL_METRICS)
     k: int = 5                                          # chunks per question
 

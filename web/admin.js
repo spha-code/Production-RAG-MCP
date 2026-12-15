@@ -259,10 +259,24 @@ function stopEvalPolling() {
     if (evalTimer) { clearTimeout(evalTimer); evalTimer = null; }
 }
 
+async function evalModels() {
+    try {
+        const data = await (await api('/admin/eval/models')).json();
+        if (Array.isArray(data.models) && data.models.length) return data;
+    } catch (e) { /* fall back to the static list below */ }
+    return { models: ['gemini-flash-lite-latest', 'gemini-flash-latest', 'gemini-pro-latest'],
+             default: 'gemini-flash-lite-latest' };
+}
+
 async function showEval() {
     stopEvalPolling();
     const backendInput = el('input', { type: 'text', class: 'eval-input', value: `${window.location.origin}/api` });
-    const modelInput = el('input', { type: 'text', class: 'eval-input', value: 'gemini-flash-lite-latest' });
+    const { models, default: defaultModel } = await evalModels();
+    const modelInput = el('select', { class: 'eval-input' },
+        ...models.map(m => el('option', { value: m }, m)));
+    modelInput.value = models.includes(sessionStorage.getItem('evalModel'))
+        ? sessionStorage.getItem('evalModel') : (defaultModel || models[0]);
+    modelInput.addEventListener('change', () => sessionStorage.setItem('evalModel', modelInput.value));
     const boxes = EVAL_METRICS.map(name => {
         const box = el('input', { type: 'checkbox', value: name });
         box.checked = true;
@@ -296,6 +310,7 @@ async function runEval(backendInput, modelInput, boxes) {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ backend: backendInput.value.trim(), model: modelInput.value.trim(), metrics })
         });
+        sessionStorage.setItem('evalModel', modelInput.value);
         showError(null);
         await loadEvalStatus();
     } catch (err) { showError(err); }
