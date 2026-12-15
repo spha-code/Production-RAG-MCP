@@ -26,7 +26,11 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
 async def serve_static(scope, receive, send):
     async def send_with_csp(message):
         if message["type"] == "http.response.start":
-            message["headers"] = [*message.get("headers", []), (b"content-security-policy", CSP.encode())]
+            # Revalidate static files every time: browsers otherwise keep an old
+            # index.html/script.js after a deploy (the ?v= query only bumps assets).
+            headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
+            message["headers"] = [*headers, (b"content-security-policy", CSP.encode()),
+                                  (b"cache-control", b"no-cache")]
         await send(message)
     try:
         await static(scope, receive, send_with_csp)
