@@ -103,3 +103,41 @@ def test_a_broken_saved_run_is_ignored(tmp_path, monkeypatch):
     path.write_text("{not json", encoding="utf-8")
     monkeypatch.setattr(admin, "EVAL_RESULTS", path)
     assert admin._load_saved_results() is None
+
+
+def test_eval_models_lists_gemini_chat_models(client, admin_key, monkeypatch):
+    class Response:
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {"models": [
+                {"name": "models/gemini-3.1-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.8-flash-tts", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-embedding-001", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemma-4-31b-it", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-flash-latest", "supportedGenerationMethods": ["generateContent"]},
+            ]}
+
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setattr(admin.requests, "get", lambda *a, **k: Response())
+    monkeypatch.setitem(admin._eval_models_cache, "at", 0.0)
+    monkeypatch.setitem(admin._eval_models_cache, "models", None)
+
+    data = client.get("/admin/eval/models", headers=ADMIN).json()
+    assert data["models"] == ["gemini-flash-lite-latest", "gemini-flash-latest",
+                              "gemini-pro-latest", "gemini-3.1-flash-lite"]
+    assert data["default"] == "gemini-flash-lite-latest"
+
+
+def test_eval_models_needs_the_admin_key_and_falls_back(client, admin_key, monkeypatch):
+    assert client.get("/admin/eval/models").status_code == 401
+
+    def boom(*a, **k):
+        raise ConnectionError("offline")
+
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setattr(admin.requests, "get", boom)
+    monkeypatch.setitem(admin._eval_models_cache, "at", 0.0)
+    monkeypatch.setitem(admin._eval_models_cache, "models", None)
+    data = client.get("/admin/eval/models", headers=ADMIN).json()
+    assert data["models"][0] == "gemini-flash-lite-latest"
