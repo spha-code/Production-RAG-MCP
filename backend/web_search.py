@@ -68,10 +68,11 @@ def search(query: str, k: int = MAX_RESULTS) -> list[dict]:
 
     The default engine mix is tried first (usually Yahoo/Bing-backed results
     with absolute links); if that yields nothing citable — all links wrapped or
-    an engine rate-limited — one explicit Bing retry usually recovers.
+    an engine rate-limited — explicit Bing and then Yahoo retries usually
+    recover (the engines throttle independently).
     """
     last_error = None
-    for backend in (None, "bing"):
+    for backend in (None, "bing", "yahoo"):
         try:
             out = _search_once(query, k, backend)
         except Exception as exc:                  # offline, rate limit, parse error, ...
