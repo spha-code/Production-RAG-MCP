@@ -132,7 +132,7 @@ const SPAN_KIND = {
     retrieve: 'retrieval', vector_search: 'retrieval', keyword_search: 'retrieval',
     rrf_merge: 'retrieval', rerank: 'retrieval',
     build_prompt: 'llm', llm: 'llm', library_answer: 'llm', overview_answer: 'llm',
-    rewrite_query: 'llm',
+    rewrite_query: 'llm', web_search: 'retrieval',
     cache_lookup: 'cache', cache_save: 'cache',
 };
 const KIND_LABEL = { route: 'Routing', retrieval: 'Retrieval', llm: 'Generation', cache: 'Cache', setup: 'Setup' };
@@ -215,7 +215,8 @@ async function showTrace(id) {
         (out.sources || []).length ? el('div', {}, el('h3', {}, 'Sources'),
             el('ol', {}, ...out.sources.map(s => el('li', {},
                 `${s.file || s.doc_id}${s.page_start != null ? `, p. ${s.page_start}${s.page_end && s.page_end !== s.page_start ? '-' + s.page_end : ''}` : ''}` +
-                `${s.section ? ' - ' + s.section : ''}${s.score != null ? ` (relevance ${s.score})` : ''}`)))) : null,
+                `${s.section ? ' - ' + s.section : ''}${s.score != null ? ` (relevance ${s.score})` : ''}` +
+                `${s.url ? ` — ${s.url}` : ''}`)))) : null,
         (t.feedback || []).length ? el('div', {}, el('h3', {}, 'Feedback'),
             ...t.feedback.map(f => el('div', {}, `${f.rating > 0 ? '👍' : '👎'} ${f.comment || ''} · ${when(f.created_at)}`))) : null,
         el('h3', {}, `Steps (${t.spans.length}) - click a step for its input and output`),

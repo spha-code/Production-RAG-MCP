@@ -7,6 +7,14 @@ from backend.app import app
 from backend.routes.upload import documents_metadata
 
 
+@pytest.fixture(autouse=True)
+def no_web_search_by_default(monkeypatch):
+    """No DuckDuckGo calls in the suite: tests that exercise web search turn it
+    on and patch backend.web_search.search themselves. Autouse so tests that
+    boot the app without the `client` fixture are covered too."""
+    monkeypatch.setenv("WEB_SEARCH_ENABLED", "false")
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     """
