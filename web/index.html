@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Production RAG - Document Intelligence Platform</title>
-    <link rel="stylesheet" href="style.css?v=4">
+    <link rel="stylesheet" href="style.css?v=5">
 
 </head>
 
@@ -95,12 +95,22 @@
                     <select id="agentSelect" class="agent-select" title="Which specialist answers">
                         <option value="">🤖 Auto (router picks)</option>
                     </select>
+                    <button class="quick-btn" id="historyToggleBtn" data-action="toggleHistory" title="Your saved conversations">🗂 History</button>
+                    <button class="quick-btn" id="shareChatBtn" data-action="shareChat" title="Create a read-only link to this conversation">🔗 Share</button>
                     <a href="admin.html" class="admin-link" target="_blank" rel="noopener">Admin ↗</a>
+                </div>
+
+                <div id="historyPanel" class="history-panel" hidden>
+                    <div class="history-head">
+                        <strong>Your conversations</strong>
+                        <button class="quick-btn" data-action="newChat">＋ New chat</button>
+                    </div>
+                    <div id="historyList" class="history-list"></div>
                 </div>
 
                 <div class="chat-container">
                     <div class="chat-messages" id="chatMessages">
-                        <div class="message message-bot">
+                        <div class="message message-bot welcome">
                             <div class="message-content">
                                 <span class="mode-indicator mode-gen">💬</span>
                                 Hello! I'm your AI assistant. I can help with:
@@ -126,6 +136,7 @@
                         <input type="text" class="chat-input" id="chatInput"
                             placeholder="Ask anything... (Press Enter to send)">
                         <button class="btn btn-primary" id="sendButton">Send</button>
+                        <button class="btn btn-secondary" id="stopButton" hidden title="Stop generating">■ Stop</button>
                     </div>
 
                     <!-- Quick Questions -->
@@ -188,6 +199,21 @@
             </div>
         </div>
 
+        <!-- Citation / source preview modal -->
+        <div class="modal-overlay" id="citeModal" hidden>
+            <div class="modal">
+                <div class="modal-head">
+                    <div class="modal-head-text">
+                        <h3 id="citeTitle">Source</h3>
+                        <div class="doc-fname" id="citeMeta"></div>
+                    </div>
+                    <button class="modal-close" data-action="closeCiteModal" aria-label="Close">×</button>
+                </div>
+                <div class="cite-actions" id="citeActions"></div>
+                <pre class="modal-body" id="citeBody"></pre>
+            </div>
+        </div>
+
         <!-- Document preview modal -->
         <div class="modal-overlay" id="docModal" hidden>
             <div class="modal">
@@ -202,7 +228,7 @@
             </div>
         </div>
     </div>
-    <script src="script.js?v=5"></script>
+    <script src="script.js?v=6"></script>
 
 </body>
 

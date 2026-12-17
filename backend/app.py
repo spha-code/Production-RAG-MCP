@@ -1,5 +1,6 @@
 import hashlib
 import os
+import secrets
 import time
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
@@ -209,6 +210,7 @@ class ChatRequest(BaseModel):
     agent: str | None = None       # force a specialist agent; empty = let the router pick
     use_cache: bool = True         # False: skip the semantic cache (e.g. evaluation runs)
     workspace_id: str | None = None  # workspace to ask in; default = the user's first workspace
+    regenerate: bool = False       # replace the last exchange with a fresh answer (also used for edits)
 
 class Source(BaseModel):
     n: int | None = None           # citation number used in the answer, e.g. [1]
@@ -231,6 +233,10 @@ class ChatResponse(BaseModel):
     rewritten_query: str | None = None  # standalone form of a follow-up question
     session_id: str | None = None
     trace_id: str | None = None    # open it on the admin page to see every step
+    stopped: bool = False          # the client stopped the stream; the answer is partial
+
+class SessionRename(BaseModel):
+    title: str
 
 class SearchRequest(BaseModel):
     query: str
@@ -701,11 +707,13 @@ def chat_stream(req: ChatRequest, request: Request):
     Cached and library answers arrive in one `done` event without tokens."""
     actor, workspace_id, role, requested_session = prepare_chat(req, request)
     events: queue.Queue = queue.Queue()
+    stop_event = threading.Event()
 
     def work():
         try:
             resp = run_chat(req, actor, workspace_id, role, requested_session,
-                            on_token=lambda piece: events.put(("token", piece)))
+                            on_token=lambda piece: events.put(("token", piece)),
+                            stop_event=stop_event)
             events.put(("done", resp.model_dump()))
         finally:
             events.put(None)
@@ -713,9 +721,14 @@ def chat_stream(req: ChatRequest, request: Request):
     threading.Thread(target=work, daemon=True).start()
 
     def stream():
-        while (item := events.get()) is not None:
-            kind, data = item
-            yield f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        try:
+            while (item := events.get()) is not None:
+                kind, data = item
+                yield f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        finally:
+            # Normal completion or client disconnect: tell the worker to stop
+            # generating tokens (a partial answer is saved with a marker).
+            stop_event.set()
 
     # X-Accel-Buffering: tell nginx to pass each event on immediately.
     return StreamingResponse(stream(), media_type="text/event-stream",
@@ -723,22 +736,27 @@ def chat_stream(req: ChatRequest, request: Request):
 
 
 def run_chat(req: ChatRequest, actor: dict, workspace_id: str, role: str,
-             requested_session: str | None = None, on_token=None) -> ChatResponse:
+             requested_session: str | None = None, on_token=None, stop_event=None) -> ChatResponse:
     """The traced chat pipeline; saves messages and the trace. on_token streams the answer."""
     store = app.state.store
     started = time.time()
     last_usage.clear()
     session_id = store.ensure_session(requested_session, title=req.query.strip(),
                                       user_id=actor.get("id"), workspace_id=workspace_id)
+    if req.regenerate and requested_session:
+        # Regenerate/edit replaces the last user+assistant exchange.
+        store.delete_last_exchange(session_id)
     trace = Trace("chat", session_id, input={"query": req.query, "k": req.k, "agent": req.agent,
-                                             "use_cache": req.use_cache, "workspace_id": workspace_id})
+                                             "use_cache": req.use_cache, "workspace_id": workspace_id,
+                                             "regenerate": bool(req.regenerate)})
     trace.meta = {"llm_provider": llm_provider(), "rerank": rerank_enabled(),
                   "hybrid": rerank_enabled() and hybrid_enabled(),
                   "web_search": web_search_enabled(), "workspace_id": workspace_id}
     try:
-        resp = answer_question(req, session_id, trace, actor, workspace_id, role, on_token)
+        resp = answer_question(req, session_id, trace, actor, workspace_id, role, on_token, stop_event)
         trace.finish(output={"answer": resp.answer, "mode": resp.mode, "agent": resp.agent,
-                             "cached": resp.cached, "sources": [s.model_dump(exclude={"chunk"}) for s in resp.sources]})
+                             "cached": resp.cached, "stopped": resp.stopped,
+                             "sources": [s.model_dump(exclude={"chunk"}) for s in resp.sources]})
     except Exception as e:
         print(f"❌ CHAT ERROR: {e}")
         capture_exception(e)
@@ -776,8 +794,10 @@ def run_chat(req: ChatRequest, actor: dict, workspace_id: str, role: str,
 
 
 def answer_question(req: ChatRequest, session_id: str, trace: Trace,
-                    actor: dict, workspace_id: str, role: str, on_token=None) -> ChatResponse:
+                    actor: dict, workspace_id: str, role: str, on_token=None,
+                    stop_event=None) -> ChatResponse:
     store, agents = app.state.store, app.state.agents
+    stopped = False
 
     with trace.span("load_history") as s:
         history = store.history(session_id)
@@ -862,7 +882,8 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace,
             mode = "web"
 
     # Semantic cache: reuse the answer to a question with the same meaning.
-    use_cache = req.use_cache and not req.agent
+    # Regenerate/edit asks for a fresh answer, so it bypasses the cache.
+    use_cache = req.use_cache and not req.agent and not req.regenerate
     if use_cache:
         with trace.span("cache_lookup", input={"max_distance": semantic_cache.CACHE_MAX_DISTANCE}) as s:
             cached = semantic_cache.lookup(app.state.cache, emb, workspace_id)
@@ -914,11 +935,18 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace,
         else:
             pieces = []
             for piece in stream_llm(query, prompt_chunks, **llm_args):
+                if stop_event is not None and stop_event.is_set():
+                    stopped = True
+                    break
                 pieces.append(piece)
                 on_token(piece)
             answer = "".join(pieces)
+            if stopped:
+                answer = (answer.rstrip() + "\n\n_(generation stopped)_").strip()
         s.output = {"answer": answer, "model": last_call.get("model"), "provider": last_call.get("provider"),
                     "streamed": on_token is not None}
+        if stopped:
+            s.output["stopped"] = True
         failed = is_llm_error(answer)
         if failed:
             # Raising hands the request to run_chat's error path, which returns
@@ -932,14 +960,15 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace,
     # general answers are both cacheable: replay is mode-checked above, so a
     # general answer stops being replayed as soon as documents cover the topic.
     # Web answers are not cached: search results (weather, prices, news) go stale.
-    if use_cache and mode != "web" and not failed and not is_fallback_answer(answer):
+    if use_cache and mode != "web" and not failed and not stopped and not is_fallback_answer(answer):
         with trace.span("cache_save"):
             semantic_cache.save(app.state.cache, emb, query, answer,
                                 {src.doc_id for src in sources if src.doc_id}, mode,
                                 [src.model_dump() for src in sources], workspace_id=workspace_id)
             metrics.CACHE_EVENTS.labels("saved").inc()
 
-    return ChatResponse(answer=answer, mode=mode, sources=sources, agent=agent_id, rewritten_query=rewritten)
+    return ChatResponse(answer=answer, mode=mode, sources=sources, agent=agent_id,
+                        rewritten_query=rewritten, stopped=stopped)
 
 @app.post("/search", response_model=list[SearchHit], dependencies=[Depends(security.limit_chat)])
 def search(req: SearchRequest, request: Request):
@@ -981,16 +1010,97 @@ def list_agents(request: Request, workspace_id: str | None = None):
             for a in app.state.agents.values()]
 
 
-@app.get("/sessions/{session_id}")
-def get_session(session_id: str, request: Request):
-    """A conversation's messages. Only its owner (or a platform admin) may read it."""
+def _owned_session(request: Request, session_id: str):
+    """The signed-in actor and a session they own (platform admins may read any)."""
     actor = auth.require_actor(request)
     session = app.state.store.get_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     if session.get("user_id") != actor.get("id") and not actor.get("is_platform_admin"):
         raise HTTPException(status_code=404, detail="Session not found")
+    return actor, session
+
+
+@app.get("/sessions")
+def list_my_sessions(request: Request, workspace_id: str | None = None):
+    """The signed-in user's chat history in one workspace (newest first)."""
+    actor = auth.require_actor(request)
+    if not actor.get("id"):
+        return []
+    store = app.state.store
+    ws_id, _ = auth.resolve_workspace(store, actor, workspace_id)
+    return store.list_sessions(limit=100, offset=0, search="", workspace_id=ws_id, user_id=actor["id"])
+
+
+@app.get("/sessions/{session_id}")
+def get_session(session_id: str, request: Request):
+    """A conversation's messages. Only its owner (or a platform admin) may read it."""
+    _, session = _owned_session(request, session_id)
     return session
+
+
+@app.patch("/sessions/{session_id}")
+def rename_session(session_id: str, body: SessionRename, request: Request):
+    """Rename a conversation (owner only)."""
+    actor, _ = _owned_session(request, session_id)
+    title = (body.title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Title must not be empty")
+    app.state.store.rename_session(session_id, title[:80])
+    return {"id": session_id, "title": title[:80]}
+
+
+@app.delete("/sessions/{session_id}")
+def delete_my_session(session_id: str, request: Request):
+    """Delete a conversation with its messages and traces (owner only)."""
+    actor, session = _owned_session(request, session_id)
+    app.state.store.delete_session(session_id)
+    audit.log(app.state.store, actor, "session.delete", target=session_id,
+              detail={"title": session.get("title"), "self_service": True},
+              workspace_id=session.get("workspace_id"))
+    return {"deleted": session_id}
+
+
+@app.post("/sessions/{session_id}/share")
+def share_session(session_id: str, request: Request):
+    """Create (or return the existing) read-only link token for a conversation."""
+    actor, session = _owned_session(request, session_id)
+    store = app.state.store
+    existing = store.get_session_share(session_id)
+    token = existing["token"] if existing else secrets.token_urlsafe(24)
+    if not existing:
+        store.create_session_share(token, session_id, actor.get("id"))
+        audit.log(store, actor, "session.share", target=session_id,
+                  workspace_id=session.get("workspace_id"))
+    return {"token": token, "path": f"/shared.html?t={token}"}
+
+
+@app.delete("/sessions/{session_id}/share")
+def unshare_session(session_id: str, request: Request):
+    """Revoke the read-only link of a conversation (owner only)."""
+    actor, session = _owned_session(request, session_id)
+    app.state.store.delete_session_share(session_id)
+    audit.log(app.state.store, actor, "session.unshare", target=session_id,
+              workspace_id=session.get("workspace_id"))
+    return {"ok": True}
+
+
+@app.get("/shared/{token}", dependencies=[Depends(security.limit_chat)])
+def shared_session(token: str):
+    """Public read-only view of a shared conversation (no ids, no trace data)."""
+    session = app.state.store.get_shared_session(token)
+    if not session:
+        raise HTTPException(status_code=404, detail="Shared conversation not found")
+    return {
+        "title": session.get("title") or "(untitled)",
+        "created_at": session.get("created_at"),
+        "updated_at": session.get("updated_at"),
+        "messages": [
+            {k: m.get(k) for k in ("role", "content", "created_at", "mode", "agent", "cached",
+                                   "stopped", "sources") if k in m}
+            for m in session.get("messages", [])
+        ],
+    }
 
 
 @app.post("/feedback")

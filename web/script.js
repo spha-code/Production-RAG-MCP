@@ -12,6 +12,8 @@ let currentWorkspaceId = localStorage.getItem('ragWorkspaceId') || null;
 let needsSetup = false;     // no accounts exist yet
 let registrationOpen = true;
 let creatingAccount = false;
+let currentAbort = null;     // AbortController of the answer stream (Stop button)
+let isGenerating = false;
 
 // ========== INITIALIZATION ==========
 document.addEventListener('DOMContentLoaded', () => {
@@ -36,7 +38,8 @@ const ACTIONS = {
     healthCheck: () => healthCheck(), quickQuestion: (q) => quickQuestion(q),
     selectFiles: (e) => selectFiles(e), selectFolder: (e) => selectFolder(e),
     toggleDebug: () => toggleDebug(), uploadTestDocument: () => uploadTestDocument(),
-    closeDocModal: () => closeDocModal(),
+    closeDocModal: () => closeDocModal(), closeCiteModal: () => closeCiteModal(),
+    toggleHistory: () => toggleHistory(), newChat: () => newChat(), shareChat: () => shareChat(),
 };
 
 // ========== AGENTS ==========
@@ -87,6 +90,8 @@ function setupEventListeners() {
     if (sendButton) {
         sendButton.addEventListener('click', sendMessage);
     }
+    const stopButton = document.getElementById('stopButton');
+    if (stopButton) stopButton.addEventListener('click', stopGeneration);
 
     // ---- accounts: sign in / register / sign out / switch workspace ----
     const authForm = document.getElementById('authForm');
@@ -175,7 +180,11 @@ async function loadAuth() {
         myWorkspaces = [];
     }
     applyAuthUI();
-    if (me) await Promise.all([loadAgents(), loadDocumentLibrary()]);
+    if (me) {
+        await Promise.all([loadAgents(), loadDocumentLibrary()]);
+        await restoreCurrentSession();
+        await loadHistory();
+    }
 }
 
 async function submitAuth(e) {
@@ -341,32 +350,40 @@ async function uploadSingleFile(file, index) {
 // ========== CHAT LOGIC ==========
 async function sendMessage() {
     const input = document.getElementById('chatInput');
-    const sendBtn = document.getElementById('sendButton');
+    if (!input || input.disabled) return;
     const query = input.value.trim();
-
-    // Prevent sending empty messages or double-sending
-    if (!query || input.disabled) return;
-
-    // UI Feedback: Disable UI
+    if (!query || isGenerating) return;
     input.value = '';
-    input.disabled = true;
-    sendBtn.disabled = true;
+    await runChat(query, {});
+}
 
-    addChatMessage(query, 'user');
+async function runChat(query, opts = {}) {
+    const input = document.getElementById('chatInput');
+    const sendBtn = document.getElementById('sendButton');
+    const stopBtn = document.getElementById('stopButton');
+    if (!query || isGenerating) return;
+    isGenerating = true;
+    input.disabled = true;
+    if (sendBtn) sendBtn.disabled = true;
+    if (stopBtn) { stopBtn.hidden = false; stopBtn.disabled = false; }
+    if (opts.addUserBubble !== false) addChatMessage(query, 'user');
     showThinkingIndicator();
 
     const startTime = Date.now();
-
+    const controller = new AbortController();
+    currentAbort = controller;
     try {
         const res = await fetch(`${API_BASE}/chat/stream`, {
             method: 'POST',
             credentials: 'same-origin',
+            signal: controller.signal,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 query,
                 session_id: currentSessionId,
                 agent: document.getElementById('agentSelect')?.value || null,
-                workspace_id: currentWorkspaceId || null
+                workspace_id: currentWorkspaceId || null,
+                regenerate: Boolean(opts.regenerate),
             })
         });
 
@@ -375,13 +392,11 @@ async function sendMessage() {
             loadAuth();
             return;
         }
-
         if (res.status === 429) {
             const wait = res.headers.get('Retry-After') || '60';
             addChatMessage(`⚠️ Too many requests. Please wait ${wait} seconds.`, 'bot', 'system');
             return;
         }
-
         if (!res.ok) {
             let detail = 'Request failed';
             try { detail = (await res.json()).detail || detail; } catch (e) { /* not json */ }
@@ -397,26 +412,123 @@ async function sendMessage() {
             currentSessionId = data.session_id;
             if (me) localStorage.setItem(`ragSessionId:${me.id}`, currentSessionId);
         }
-
         recordResponseTime(Date.now() - startTime);
-        addChatMessage(
-            data.answer || "No response received.",
-            'bot',
-            data.mode || 'general',
-            Date.now() - startTime,
-            data.sources || [],
-            Boolean(data.cached),
-            data
-        );
-
+        if (opts.reloadAfter || opts.regenerate) {
+            // Regenerate/edit: the server replaced the last exchange -> repaint from the server truth.
+            await loadSessionMessages(currentSessionId);
+        } else {
+            addChatMessage(
+                data.answer || "No response received.",
+                'bot',
+                data.mode || 'general',
+                Date.now() - startTime,
+                data.sources || [],
+                Boolean(data.cached),
+                data
+            );
+            refreshMessageActions();
+        }
+        loadHistory();
     } catch (err) {
-        addChatMessage("❌ Backend connection error.", 'bot', 'system');
+        if (err && err.name === 'AbortError') {
+            hideThinkingIndicator();
+            addChatMessage('⏹ Generation stopped.', 'bot', 'system');
+            // The server saves the partial answer with a "(generation stopped)" note;
+            // re-sync the conversation once it has had a moment to finish.
+            setTimeout(() => { if (currentSessionId) loadSessionMessages(currentSessionId); loadHistory(); }, 1500);
+        } else {
+            addChatMessage("❌ Backend connection error.", 'bot', 'system');
+        }
     } finally {
-        // Re-enable UI
         hideThinkingIndicator();
+        isGenerating = false;
+        currentAbort = null;
         input.disabled = false;
-        sendBtn.disabled = false;
+        if (sendBtn) sendBtn.disabled = false;
+        if (stopBtn) stopBtn.hidden = true;
         input.focus();
+    }
+}
+
+function stopGeneration() {
+    if (currentAbort) {
+        const stopBtn = document.getElementById('stopButton');
+        if (stopBtn) stopBtn.disabled = true;
+        currentAbort.abort();
+    }
+}
+
+async function regenerateLast() {
+    if (isGenerating) return;
+    const users = [...document.querySelectorAll('#chatMessages .message-user')];
+    const last = users[users.length - 1];
+    const text = last && last.dataset.raw ? last.dataset.raw : '';
+    if (!text || !currentSessionId) return;
+    await runChat(text, { regenerate: true, addUserBubble: false, reloadAfter: true });
+}
+
+function editLastUser() {
+    if (isGenerating || !currentSessionId) return;
+    const users = [...document.querySelectorAll('#chatMessages .message-user')];
+    const el = users[users.length - 1];
+    if (!el || el.querySelector('.msg-edit')) return;
+    const raw = el.dataset.raw || '';
+    const content = el.querySelector('.message-content') || el;
+    const original = [...content.childNodes];
+    const box = document.createElement('div');
+    box.className = 'msg-edit';
+    const ta = document.createElement('textarea');
+    ta.value = raw;
+    ta.rows = Math.min(6, Math.max(2, Math.ceil(raw.length / 60)));
+    const save = document.createElement('button');
+    save.className = 'btn btn-primary';
+    save.textContent = 'Save & regenerate';
+    const cancel = document.createElement('button');
+    cancel.className = 'btn btn-secondary';
+    cancel.textContent = 'Cancel';
+    const restore = () => { box.remove(); original.forEach(n => content.appendChild(n)); refreshMessageActions(); };
+    cancel.addEventListener('click', restore);
+    save.addEventListener('click', async () => {
+        const text = ta.value.trim();
+        if (!text) return;
+        box.remove();
+        original.forEach(n => n.remove());
+        await runChat(text, { regenerate: true, addUserBubble: false, reloadAfter: true });
+    });
+    box.append(ta, save, cancel);
+    original.forEach(n => n.remove());
+    content.appendChild(box);
+    document.querySelectorAll('#chatMessages .msg-actions').forEach(n => n.remove());
+    ta.focus();
+}
+
+// Edit / Regenerate buttons live on the newest user + assistant messages only.
+function refreshMessageActions() {
+    document.querySelectorAll('#chatMessages .msg-actions').forEach(n => n.remove());
+    if (!me) return;
+    const users = [...document.querySelectorAll('#chatMessages .message-user')];
+    const bots = [...document.querySelectorAll('#chatMessages .message-bot')].filter(b => !b.classList.contains('welcome'));
+    const lastUser = users[users.length - 1];
+    const lastBot = bots[bots.length - 1];
+    if (lastUser) {
+        const bar = document.createElement('div');
+        bar.className = 'msg-actions';
+        const btn = document.createElement('button');
+        btn.textContent = '✏️ Edit';
+        btn.title = 'Edit this prompt and regenerate the answer';
+        btn.addEventListener('click', editLastUser);
+        bar.appendChild(btn);
+        (lastUser.querySelector('.message-content') || lastUser).appendChild(bar);
+    }
+    if (lastBot && !lastBot.querySelector('.message-system')) {
+        const bar = document.createElement('div');
+        bar.className = 'msg-actions';
+        const btn = document.createElement('button');
+        btn.textContent = '🔄 Regenerate';
+        btn.title = 'Generate a fresh answer to the last prompt';
+        btn.addEventListener('click', regenerateLast);
+        bar.appendChild(btn);
+        (lastBot.querySelector('.message-content') || lastBot).appendChild(bar);
     }
 }
 
@@ -427,39 +539,246 @@ async function readAnswerStream(res) {
     let bubble = null, textNode = null, final = null, buffer = '';
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
-    for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let cut;
-        while ((cut = buffer.indexOf('\n\n')) >= 0) {
-            const block = buffer.slice(0, cut);
-            buffer = buffer.slice(cut + 2);
-            const event = (block.match(/^event: (.*)$/m) || [])[1];
-            const dataLine = (block.match(/^data: (.*)$/m) || [])[1];
-            if (!event || dataLine === undefined) continue;
-            const data = JSON.parse(dataLine);
-            if (event === 'token') {
-                if (!bubble) {
-                    hideThinkingIndicator();
-                    bubble = document.createElement('div');
-                    bubble.className = 'message message-bot streaming';
-                    const content = document.createElement('div');
-                    content.className = 'message-content';
-                    textNode = document.createTextNode('');
-                    content.appendChild(textNode);
-                    bubble.appendChild(content);
-                    container.appendChild(bubble);
+    try {
+        for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let cut;
+            while ((cut = buffer.indexOf('\n\n')) >= 0) {
+                const block = buffer.slice(0, cut);
+                buffer = buffer.slice(cut + 2);
+                const event = (block.match(/^event: (.*)$/m) || [])[1];
+                const dataLine = (block.match(/^data: (.*)$/m) || [])[1];
+                if (!event || dataLine === undefined) continue;
+                const data = JSON.parse(dataLine);
+                if (event === 'token') {
+                    if (!bubble) {
+                        hideThinkingIndicator();
+                        bubble = document.createElement('div');
+                        bubble.className = 'message message-bot streaming';
+                        const content = document.createElement('div');
+                        content.className = 'message-content';
+                        textNode = document.createTextNode('');
+                        content.appendChild(textNode);
+                        bubble.appendChild(content);
+                        container.appendChild(bubble);
+                    }
+                    textNode.data += data;            // text only: safe from XSS
+                    container.scrollTop = container.scrollHeight;
+                } else if (event === 'done') {
+                    final = data;
                 }
-                textNode.data += data;            // text only: safe from XSS
-                container.scrollTop = container.scrollHeight;
-            } else if (event === 'done') {
-                final = data;
             }
         }
+    } catch (err) {
+        if (bubble) bubble.remove();               // aborted/stream broke: drop the temp bubble
+        throw err;
     }
     if (bubble) bubble.remove();               // replaced by the full message with citations
     return final;
+}
+
+// ========== CONVERSATION HISTORY (server-loaded) ==========
+function clearMessagesExceptWelcome() {
+    const container = document.getElementById('chatMessages');
+    while (container.children.length > 1) container.lastElementChild.remove();
+}
+
+async function loadHistory() {
+    const listEl = document.getElementById('historyList');
+    if (!listEl || !me) return;
+    try {
+        const res = await fetch(`${API_BASE}/sessions${workspaceQuery()}`, { credentials: 'same-origin' });
+        if (!res.ok) return;
+        const sessions = await res.json();
+        listEl.replaceChildren();
+        if (!sessions.length) {
+            const empty = document.createElement('div');
+            empty.className = 'history-empty';
+            empty.textContent = 'No conversations yet.';
+            listEl.appendChild(empty);
+            return;
+        }
+        sessions.forEach(s => {
+            const item = document.createElement('div');
+            item.className = `history-item${s.id === currentSessionId ? ' active' : ''}`;
+            const title = document.createElement('span');
+            title.className = 'h-title';
+            title.textContent = s.title || '(untitled)';
+            title.title = s.title || '';
+            const meta = document.createElement('span');
+            meta.className = 'h-meta';
+            const when = s.updated_at ? new Date(s.updated_at * 1000).toLocaleString() : '';
+            meta.textContent = `${s.messages || 0} msgs · ${when}`;
+            const del = document.createElement('button');
+            del.className = 'history-del';
+            del.textContent = '🗑';
+            del.title = 'Delete conversation';
+            del.addEventListener('click', async (ev) => {
+                ev.stopPropagation();
+                if (!confirm('Delete this conversation?')) return;
+                const r = await fetch(`${API_BASE}/sessions/${encodeURIComponent(s.id)}`, {
+                    method: 'DELETE', credentials: 'same-origin'
+                });
+                if (r.ok && s.id === currentSessionId) {
+                    newChat();
+                } else {
+                    loadHistory();
+                }
+            });
+            item.addEventListener('click', () => openSession(s.id));
+            item.append(title, meta, del);
+            listEl.appendChild(item);
+        });
+    } catch (e) { /* history is best-effort */ }
+}
+
+async function loadSessionMessages(sessionId) {
+    if (!sessionId) return false;
+    try {
+        const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`, { credentials: 'same-origin' });
+        if (!res.ok) return false;
+        const data = await res.json();
+        clearMessagesExceptWelcome();
+        chatLog = [];
+        for (const m of data.messages || []) {
+            if (m.role === 'user') {
+                addChatMessage(m.content, 'user');
+            } else {
+                addChatMessage(m.content, 'bot', m.mode || 'general', null, m.sources || [],
+                               Boolean(m.cached), { agent: m.agent, trace_id: m.trace_id });
+            }
+        }
+        if (data.title) {
+            const firstUser = (data.messages || []).find(m => m.role === 'user');
+            if (firstUser) document.getElementById('chatInput').placeholder = 'Ask anything... (Press Enter to send)';
+        }
+        refreshMessageActions();
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
+async function openSession(sessionId) {
+    if (isGenerating) return;
+    const ok = await loadSessionMessages(sessionId);
+    if (!ok) {
+        showSystemOutput('Could not load that conversation.');
+        loadHistory();
+        return;
+    }
+    currentSessionId = sessionId;
+    if (me) localStorage.setItem(`ragSessionId:${me.id}`, sessionId);
+    loadHistory();
+}
+
+async function restoreCurrentSession() {
+    if (!currentSessionId) return;
+    const ok = await loadSessionMessages(currentSessionId);
+    if (!ok) {
+        currentSessionId = null;
+        if (me) localStorage.removeItem(`ragSessionId:${me.id}`);
+    }
+}
+
+function toggleHistory() {
+    const panel = document.getElementById('historyPanel');
+    if (!panel) return;
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden) loadHistory();
+}
+
+function newChat() {
+    if (isGenerating) return;
+    clearChat();
+    loadHistory();
+    document.getElementById('chatInput')?.focus();
+}
+
+async function shareChat() {
+    if (!currentSessionId) {
+        showSystemOutput('Ask a question first — then you can share the conversation.');
+        return;
+    }
+    try {
+        const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(currentSessionId)}/share`, {
+            method: 'POST', credentials: 'same-origin'
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const url = window.location.origin + data.path;
+        let copied = false;
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(url);
+                copied = true;
+            }
+        } catch (e) { /* clipboard may be unavailable */ }
+        showSystemOutput(`${copied ? 'Read-only link copied: ' : 'Read-only link: '}${url}`);
+        alert(`${copied ? 'Read-only link copied to clipboard:\n' : 'Read-only link:\n'}${url}`);
+    } catch (e) {
+        showSystemOutput(`Could not create a share link (${e.message}).`);
+    }
+}
+
+// ========== CITATION / SOURCE PREVIEW ==========
+function openSourcePreview(source) {
+    const modal = document.getElementById('citeModal');
+    if (!modal) return;
+    const title = document.getElementById('citeTitle');
+    const meta = document.getElementById('citeMeta');
+    const body = document.getElementById('citeBody');
+    const actions = document.getElementById('citeActions');
+    title.textContent = source.file || source.url || 'Source';
+    const parts = [];
+    if (source.n) parts.push(`[${source.n}]`);
+    if (source.page_start != null) parts.push(pageLabel(source).replace(/^,\s*/, ''));
+    if (source.section) parts.push(source.section);
+    if (typeof source.score === 'number') parts.push(`relevance ${source.score.toFixed(2)}`);
+    if (typeof source.distance === 'number') parts.push(`distance ${source.distance}`);
+    meta.textContent = parts.join(' · ') || (source.doc_id || '');
+    actions.replaceChildren();
+    if (source.url && /^https?:\/\//i.test(source.url)) {
+        const link = document.createElement('a');
+        link.className = 'btn btn-secondary';
+        link.href = source.url;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = 'Open page ↗';
+        actions.appendChild(link);
+    }
+    if (source.doc_id && source.doc_id !== 'web') {
+        const btn = document.createElement('button');
+        btn.className = 'btn btn-secondary';
+        btn.textContent = 'View in document';
+        btn.addEventListener('click', async () => {
+            body.textContent = 'Loading document…';
+            try {
+                const res = await fetch(`${API_BASE}/upload/documents/${encodeURIComponent(source.doc_id)}/text`,
+                                        { credentials: 'same-origin' });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                const text = data.text || '';
+                body.textContent = text.length > 50000
+                    ? text.slice(0, 50000) + `\n\n… truncated at 50000 characters (${text.length} total)`
+                    : text;
+            } catch (e) {
+                body.textContent = `Could not load the document text (${e.message}).`;
+            }
+        });
+        actions.appendChild(btn);
+    }
+    body.textContent = source.chunk || (source.url
+        ? 'Web result — open the page for the full content.'
+        : 'Excerpt not stored for this message — use "View in document" to read the source.');
+    modal.hidden = false;
+}
+
+function closeCiteModal() {
+    const modal = document.getElementById('citeModal');
+    if (modal) modal.hidden = true;
 }
 
 // ========== UI RENDERING ==========
@@ -467,6 +786,7 @@ function addChatMessage(text, sender, mode = 'general', responseTime = null, sou
     const container = document.getElementById('chatMessages');
     const msgDiv = document.createElement('div');
     msgDiv.className = `message message-${sender}`;
+    if (sender === 'user') msgDiv.dataset.raw = text.trim();
 
     const contentDiv = document.createElement('div');
     contentDiv.className = 'message-content';
@@ -548,6 +868,7 @@ function buildSources(sources, cached) {
             const score = typeof source.score === 'number' ? `relevance ${source.score.toFixed(2)}\n` : '';
             const url = source.url ? `${source.url}\n` : '';
             chip.title = `${url}${source.section ? source.section + '\n' : ''}${score}${source.chunk || ''}`;
+            chip.addEventListener('click', () => openSourcePreview(source));
             wrap.appendChild(chip);
         });
     }
@@ -971,6 +1292,7 @@ function renderWithCitations(target, text, sources) {
             sup.className = 'citation';
             sup.textContent = `[${m[1]}]`;
             sup.title = `${s.file || s.url || 'document'}${pageLabel(s)}${s.section ? ' - ' + s.section : ''}${s.url ? ' · ' + s.url : ''}`;
+            sup.addEventListener('click', () => openSourcePreview(s));
             target.appendChild(sup);
         } else {
             target.appendChild(document.createTextNode(part));
@@ -1015,6 +1337,7 @@ function clearChat() {
     currentSessionId = null;                     // the next message starts a new session
     if (me) localStorage.removeItem(`ragSessionId:${me.id}`);
     updateChatModeIndicator('general');
+    refreshMessageActions();
     showSystemOutput('Chat cleared.');
 }
 
