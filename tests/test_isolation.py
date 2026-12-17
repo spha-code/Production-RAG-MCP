@@ -2,12 +2,14 @@
 import io
 import sqlite3
 
-from helpers import sign_in
+from helpers import sign_in, wait_upload
 
 
 def upload(client, name, text, **data):
-    return client.post("/upload/", files={"file": (name, io.BytesIO(text.encode()), "text/plain")},
-                       data={"chunk_size": 500, "chunk_overlap": 50, **data})
+    response = client.post("/upload/", files={"file": (name, io.BytesIO(text.encode()), "text/plain")},
+                           data={"chunk_size": 500, "chunk_overlap": 50, **data})
+    wait_upload(client, response)
+    return response
 
 
 def as_user(client, email, password, name="User"):

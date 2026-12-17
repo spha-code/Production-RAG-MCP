@@ -11,8 +11,11 @@ from backend.routes.upload import documents_metadata
 
 
 def upload(client, name="note.txt", text="The capital of Ruritania is Zenda.", **data):
-    return client.post("/upload/", files={"file": (name, io.BytesIO(text.encode()), "text/plain")},
-                       data={"chunk_size": 500, "chunk_overlap": 50, **data})
+    from helpers import wait_upload
+    response = client.post("/upload/", files={"file": (name, io.BytesIO(text.encode()), "text/plain")},
+                           data={"chunk_size": 500, "chunk_overlap": 50, **data})
+    wait_upload(client, response)
+    return response
 
 
 def fake_llm_tokens(mock_llm, model="gemini-flash-lite-latest", tokens_in=1000, tokens_out=500):

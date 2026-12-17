@@ -1,5 +1,7 @@
 import os
+import io
 import json
+import re
 import uuid
 import hashlib
 import shutil
@@ -24,7 +26,7 @@ from backend.hybrid import keyword_index
 
 router = APIRouter(tags=["upload"])
 
-SUPPORTED_EXTENSIONS = {'.txt', '.md', '.pdf', '.docx', '.csv'}
+SUPPORTED_EXTENSIONS = {'.txt', '.md', '.pdf', '.docx', '.csv', '.xlsx', '.pptx', '.html', '.htm'}
 DOCUMENTS_DIR = "documents"
 os.makedirs(DOCUMENTS_DIR, exist_ok=True)
 
@@ -38,11 +40,48 @@ def detect_file_encoding(file_path: str) -> str:
     with open(file_path, 'rb') as f:
         return chardet.detect(f.read())['encoding'] or 'utf-8'
 
-def extract_pages_from_pdf(file_path: str) -> List[str]:
+# Pages with less text than this are treated as scanned/image-only and OCR'd.
+OCR_MIN_CHARS = 20
+
+
+def _pdf_page_texts(file_path: str) -> List[str]:
     try:
         return [page.extract_text() or "" for page in PdfReader(file_path).pages]
     except Exception as e:
         raise HTTPException(400, f"PDF extraction failed: {e}")
+
+
+def ocr_pdf_page(file_path: str, page_index: int) -> str:
+    """OCR one scanned PDF page. Needs PyMuPDF (render) + pytesseract + the
+    tesseract binary; returns "" (silently skipping OCR) when unavailable."""
+    try:
+        try:
+            import pymupdf as fitz        # PyMuPDF >= 1.24
+        except ImportError:
+            import fitz
+        import pytesseract
+        from PIL import Image
+        with fitz.open(file_path) as doc:
+            page = doc.load_page(page_index)
+            pix = page.get_pixmap(dpi=200)
+            image = Image.open(io.BytesIO(pix.tobytes("png")))
+            return pytesseract.image_to_string(image).strip()
+    except Exception:
+        return ""
+
+
+def extract_pages_from_pdf(file_path: str) -> List[str]:
+    pages = _pdf_page_texts(file_path)
+    if not pages:
+        return [""]
+    out = []
+    for index, text in enumerate(pages):
+        if len(text.strip()) < OCR_MIN_CHARS:
+            ocr = ocr_pdf_page(file_path, index)
+            if ocr:
+                text = "\n".join(part for part in (text.strip(), ocr.strip()) if part)
+        out.append(text)
+    return out
 
 def extract_text_from_pdf(file_path: str) -> str:
     return "\n".join(extract_pages_from_pdf(file_path)).strip()
@@ -62,6 +101,57 @@ def extract_text_from_csv(file_path: str) -> str:
         lines.append(f"Row {i+1}: " + " | ".join(f"{k}:{v}" for k, v in row.items()))
     return "\n".join(lines)
 
+def extract_text_from_xlsx(file_path: str) -> str:
+    try:
+        sheets = pd.read_excel(file_path, sheet_name=None)      # all sheets (openpyxl)
+    except Exception as e:
+        raise HTTPException(400, f"XLSX extraction failed: {e}")
+    parts = []
+    for name, frame in sheets.items():
+        parts.append(f"## Sheet: {name}")
+        parts.append(frame.fillna("").to_string(index=False))
+    return "\n".join(parts)
+
+def extract_text_from_pptx(file_path: str) -> str:
+    try:
+        from pptx import Presentation
+        prs = Presentation(file_path)
+    except Exception as e:
+        raise HTTPException(400, f"PPTX extraction failed: {e}")
+    parts = []
+    for number, slide in enumerate(prs.slides, 1):
+        texts = []
+        for shape in slide.shapes:
+            if getattr(shape, "has_text_frame", False) and shape.has_text_frame:
+                text = shape.text_frame.text.strip()
+                if text:
+                    texts.append(text)
+            if getattr(shape, "has_table", False) and shape.has_table:
+                for row in shape.table.rows:
+                    texts.append(" | ".join(cell.text.strip() for cell in row.cells))
+        try:
+            if slide.has_notes_slide and slide.notes_slide.notes_text_frame is not None:
+                notes = slide.notes_slide.notes_text_frame.text.strip()
+                if notes:
+                    texts.append(f"[Notes] {notes}")
+        except Exception:
+            pass
+        if texts:
+            parts.append(f"## Slide {number}\n" + "\n".join(texts))
+    return "\n\n".join(parts)
+
+def extract_text_from_html(file_path: str) -> str:
+    from lxml import html as lxml_html
+    raw = Path(file_path).read_text(encoding=detect_file_encoding(file_path), errors="replace")
+    raw = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", raw, flags=re.S | re.I)
+    try:
+        root = lxml_html.fromstring(raw)
+        text = root.text_content()
+    except Exception:
+        text = re.sub(r"<[^>]+>", " ", raw)
+    lines = [line.strip() for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
+
 def extract_text_from_txt(file_path: str) -> str:
     with open(file_path, encoding=detect_file_encoding(file_path)) as f:
         return f.read()
@@ -75,8 +165,12 @@ def extract_text(file_path: str, file_type: str) -> str:
         'pdf':  extract_text_from_pdf,
         'docx': extract_text_from_docx,
         'csv':  extract_text_from_csv,
+        'xlsx': extract_text_from_xlsx,
+        'pptx': extract_text_from_pptx,
+        'html': extract_text_from_html,
+        'htm':  extract_text_from_html,
         'txt':  extract_text_from_txt,
-        'md':   extract_text_from_txt
+        'md':   extract_text_from_txt,
     }
 
     if file_type not in extract_map:
@@ -193,12 +287,16 @@ def enrich_document_meta(doc_meta: Dict[str, Any]) -> None:
 # ------------------------------------------------------------------
 # ChromaDB Storage Helpers
 # ------------------------------------------------------------------
+class IngestCancelled(Exception):
+    """Raised inside the embedding loop when a job was cancelled."""
+
+
 def store_document_chunks(fastapi_app, document_id: str, chunks: List[str], metadata: Dict[str, Any],
-                          chunk_metas: List[Dict[str, Any]] | None = None):
-    """
-    Background task to embed and store chunks.
-    `fastapi_app` is the running app (request.app), passed in by the route.
-    """
+                          chunk_metas: List[Dict[str, Any]] | None = None,
+                          progress=None, cancelled=None):
+    """Embed and store a document's chunks in batches (called by the ingestion
+    worker; progress(fraction) reports embedding progress and cancelled() lets a
+    cancel request stop between batches)."""
     # 1. Prepare flat metadata for ChromaDB
     # Copy so the in-memory document metadata keeps its custom_metadata
     metadata = dict(metadata)
@@ -206,25 +304,33 @@ def store_document_chunks(fastapi_app, document_id: str, chunks: List[str], meta
 
     # Merge them into a single flat dict. doc_id/file match what startup
     # re-indexing writes and what /chat filters on. None values are dropped
-    # (e.g. page_count of a text file) because Chroma rejects them.
+    # (e.g. page_count of a text file) because Chroma rejects them, as are
+    # nested dicts/lists (only str/int/float/bool are allowed).
     flat_metadata = {k: v for k, v in {**metadata, **custom_meta,
                      "doc_id": document_id, "file": metadata.get("filename", "")}.items()
-                     if v is not None}
+                     if v is not None and isinstance(v, (str, int, float, bool))}
 
-    ids = [f"{document_id}_{i}" for i in range(len(chunks))]
-    embs = fastapi_app.state.encoder.encode(chunks).tolist()
-
-    # 2. Use the flattened metadata
-    fastapi_app.state.collection.upsert(
-        documents=chunks,
-        embeddings=embs,
-        ids=ids,
-        metadatas=[{**flat_metadata, **(chunk_metas[i] if chunk_metas else {}), "chunk_idx": i}
-                   for i in range(len(chunks))]
-    )
+    total = len(chunks)
+    batch_size = 32
+    for start in range(0, total, batch_size):
+        if cancelled and cancelled():
+            raise IngestCancelled()
+        stop = min(start + batch_size, total)
+        batch = chunks[start:stop]
+        ids = [f"{document_id}_{i}" for i in range(start, stop)]
+        embs = fastapi_app.state.encoder.encode(batch).tolist()
+        fastapi_app.state.collection.upsert(
+            documents=batch,
+            embeddings=embs,
+            ids=ids,
+            metadatas=[{**flat_metadata, **(chunk_metas[i] if chunk_metas else {}), "chunk_idx": i}
+                       for i in range(start, stop)]
+        )
+        if progress:
+            progress(stop / max(1, total))
     keyword_index.invalidate()
 
-    # 3. Existing cached answers stay valid: the new document is additional
+    # 2. Existing cached answers stay valid: the new document is additional
     #    knowledge, it does not change what the other documents say.
 # ------------------------------------------------------------------
 # Background & Startup Helpers
@@ -255,7 +361,6 @@ def find_duplicate(text_hash: str, visible: Dict[str, Dict[str, Any]] | None = N
 @router.post("/", dependencies=[Depends(security.limit_upload)])
 async def upload_document(
     request: Request,
-    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     metadata: str = Form('{}'),
     chunk_size: int = Form(1000),
@@ -289,79 +394,132 @@ async def upload_document(
             and len(str(v)) <= 500 for k, v in custom.items()):
         raise HTTPException(400, "metadata must be a flat JSON object (max 20 keys, short values)")
 
-    doc_id = str(uuid.uuid4())
-    doc_folder = Path(DOCUMENTS_DIR) / doc_id
-    doc_folder.mkdir(parents=True, exist_ok=True)
-    original_path = doc_folder / f"original{ext}"
-
     content = await file.read(security.max_upload_bytes() + 1)
     if len(content) > security.max_upload_bytes():
-        shutil.rmtree(doc_folder, ignore_errors=True)
         raise HTTPException(413, f"File too large: at most {security.max_upload_bytes() // (1024 * 1024)} MB")
-    original_path.write_bytes(content)
 
-    file_type = ext[1:] # remove the dot
-    try:
-        # PDF parsing is slow and blocking: run it in a worker thread so other
-        # requests (chat, health) keep being served meanwhile.
-        result = await run_in_threadpool(process_document, str(original_path), file.filename,
-                                         file_type, chunk_size, chunk_overlap)
-    except Exception:
-        shutil.rmtree(doc_folder, ignore_errors=True)
-        raise
-
-    # Guardrail: same extracted text = same document, whatever the file is called.
-    existing = find_duplicate(result["text_hash"], visible)
+    # Guardrail: same bytes = same document, whatever the file is called. The
+    # raw-content hash is available immediately, so duplicates still get a fast
+    # 409 without waiting for extraction/indexing.
+    content_hash = hashlib.sha256(content).hexdigest()
+    existing = next((m for m in visible.values() if m.get("content_hash") == content_hash), None)
     if existing:
-        shutil.rmtree(doc_folder, ignore_errors=True)
         raise HTTPException(409, {
             "message": f"Already uploaded as '{existing['filename']}'",
             "document_id": existing["document_id"],
             "filename": existing["filename"],
         })
+    # Also catch a duplicate whose first upload is still queued/processing.
+    store = request.app.state.store
+    pending_duplicate = next(
+        (job for job in store.list_ingest_jobs(active_only=True, workspace_id=workspace_id, limit=500)
+         if job.get("content_hash") == content_hash), None)
+    if pending_duplicate:
+        raise HTTPException(409, {
+            "message": f"Already uploaded as '{pending_duplicate['filename']}'",
+            "document_id": pending_duplicate["document_id"],
+            "filename": pending_duplicate["filename"],
+        })
 
-    doc_meta = {
-        "document_id": doc_id,
-        "filename": file.filename,
-        "file_type": file_type,
-        "file_size": len(content),
-        "upload_time": datetime.now(UTC).isoformat(), # Modernized UTC call
-        "original_path": str(original_path),
-        "total_chunks": result["total_chunks"],
-        "text_hash": result["text_hash"],
-        "chunker_version": result["chunker_version"],
-        "custom_metadata": custom,
-        # What the library shows: real title, opening snippet, first section, page count.
-        "title": result["title"],
-        "preview": result["preview"],
-        "section": result["section"],
-        "page_count": result["page_count"],
-        # Workspace ownership + ACL: "workspace" = all members, "private" = uploader + admins.
-        "workspace_id": workspace_id,
-        "uploaded_by": actor.get("id"),
-        "visibility": visibility,
-    }
-    
-    documents_metadata[doc_id] = doc_meta
-    (doc_folder / "meta.json").write_text(json.dumps(doc_meta, indent=2))
+    doc_id = str(uuid.uuid4())
+    doc_folder = Path(DOCUMENTS_DIR) / doc_id
+    doc_folder.mkdir(parents=True, exist_ok=True)
+    original_path = doc_folder / f"original{ext}"
+    original_path.write_bytes(content)
+    file_type = ext[1:] # remove the dot
 
-    # Trigger indexing in the background
-    background_tasks.add_task(store_document_chunks, request.app, doc_id, result["chunks"], doc_meta,
-                              result["chunk_metas"])
+    # Extraction, chunking, duplicate check and embedding happen in the
+    # background ingestion worker; the request returns a job the client can poll.
+    job = request.app.state.ingest.submit(
+        request.app.state.store,
+        document_id=doc_id, workspace_id=workspace_id, user_id=actor.get("id"),
+        filename=file.filename, file_type=file_type, original_path=str(original_path),
+        content_hash=content_hash, chunk_size=chunk_size, chunk_overlap=chunk_overlap,
+        options={"custom_metadata": custom, "visibility": visibility, "file_size": len(content),
+                 "upload_time": datetime.now(UTC).isoformat()},
+    )
     audit.log(request.app.state.store, actor, "doc.upload", target=doc_id,
-              detail={"filename": file.filename, "visibility": visibility,
-                      "chunks": result["total_chunks"]},
+              detail={"filename": file.filename, "visibility": visibility, "job_id": job["id"]},
               workspace_id=workspace_id)
 
     return {
-        "status": "success",
+        "status": "queued",
+        "job_id": job["id"],
         "document_id": doc_id,
         "filename": file.filename,
         "file_type": file_type,
-        "total_chunks": result["total_chunks"],
-        "message": "Document uploaded and indexing started",
-        "document_url": f"/upload/documents/{doc_id}/download"
+        "message": "Document queued for indexing",
+        "document_url": f"/upload/documents/{doc_id}/download",
     }
+
+
+# ---------- ingestion jobs (Phase 1 · PR 1) ----------
+def _job_access(request: Request, job_id: str, write: bool = False):
+    actor = auth.require_actor(request)
+    store = request.app.state.store
+    job = store.get_ingest_job(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    if actor.get("is_platform_admin"):
+        return actor, job, "owner"
+    membership = store.get_membership(job["workspace_id"], actor["id"]) if actor.get("id") else None
+    if not membership:
+        raise HTTPException(404, "Job not found")
+    if write and not auth.can_edit(membership["role"], actor):
+        raise HTTPException(403, "Editor role required")
+    return actor, job, membership["role"]
+
+
+@router.get("/jobs")
+def list_jobs(request: Request, workspace_id: str | None = None, status: str | None = None,
+              active: bool = False, limit: int = 50):
+    actor = auth.require_actor(request)
+    store = request.app.state.store
+    limit = min(max(int(limit), 1), 200)
+    if workspace_id:
+        ws_id, _ = auth.resolve_workspace(store, actor, workspace_id)
+        return store.list_ingest_jobs(status=status, workspace_id=ws_id, active_only=active, limit=limit)
+    if actor.get("is_platform_admin"):
+        return store.list_ingest_jobs(status=status, active_only=active, limit=limit)
+    ws_id, _ = auth.resolve_workspace(store, actor, None)
+    return store.list_ingest_jobs(status=status, workspace_id=ws_id, active_only=active, limit=limit)
+
+
+@router.get("/jobs/{job_id}")
+def get_job(request: Request, job_id: str):
+    _, job, _ = _job_access(request, job_id)
+    return job
+
+
+@router.post("/jobs/{job_id}/retry")
+def retry_job(request: Request, job_id: str):
+    actor, job, _ = _job_access(request, job_id, write=True)
+    store = request.app.state.store
+    if job["status"] not in ("failed", "cancelled"):
+        raise HTTPException(400, "Only failed or cancelled jobs can be retried")
+    if not Path(job["original_path"]).exists():
+        raise HTTPException(400, "The uploaded file is no longer on disk; upload it again")
+    updated = store.retry_ingest_job(job_id)
+    request.app.state.ingest.notify()
+    audit.log(store, actor, "doc.retry", target=job["document_id"],
+              detail={"job_id": job_id, "filename": job["filename"]}, workspace_id=job["workspace_id"])
+    return updated
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_job(request: Request, job_id: str):
+    actor, job, _ = _job_access(request, job_id, write=True)
+    store = request.app.state.store
+    if job["status"] in store.INGEST_DONE:
+        raise HTTPException(400, "This job has already finished")
+    updated = store.cancel_ingest_job(job_id)
+    if updated and updated["status"] == "cancelled":
+        # Queued job cancelled before the worker picked it up: remove the file.
+        shutil.rmtree(Path(job["original_path"]).parent, ignore_errors=True)
+    audit.log(store, actor, "doc.cancel", target=job["document_id"],
+              detail={"job_id": job_id, "filename": job["filename"]}, workspace_id=job["workspace_id"])
+    return updated
+
 
 @router.get("/documents")
 def list_documents(request: Request, workspace_id: str | None = None):
@@ -431,6 +589,7 @@ def delete_document(document_id: str, request: Request):
     semantic_cache.forget_documents(request.app.state.cache, {document_id})
 
     del documents_metadata[document_id]
+    request.app.state.store.delete_ingest_jobs_for_document(document_id)
     audit.log(request.app.state.store, actor, "doc.delete", target=document_id,
               detail={"filename": doc_info.get("filename")}, workspace_id=ws_id)
     return {"status": "success", "message": "Document deleted from disk and index"}

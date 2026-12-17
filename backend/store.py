@@ -90,6 +90,24 @@ CREATE TABLE IF NOT EXISTS rate_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     key TEXT, bucket TEXT, ts REAL
 );
+CREATE TABLE IF NOT EXISTS ingest_jobs (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT,
+    filename TEXT, file_type TEXT, original_path TEXT,
+    chunk_size INTEGER DEFAULT 1000, chunk_overlap INTEGER DEFAULT 200,
+    status TEXT NOT NULL DEFAULT 'queued',
+    stage TEXT DEFAULT '',
+    progress REAL NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT,
+    options TEXT,
+    result TEXT,
+    created_at REAL, started_at REAL, finished_at REAL
+);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id, id);
@@ -100,6 +118,8 @@ CREATE INDEX IF NOT EXISTS idx_usage_user_ts ON usage_events(user_id, ts);
 CREATE INDEX IF NOT EXISTS idx_usage_workspace_ts ON usage_events(workspace_id, ts);
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
 CREATE INDEX IF NOT EXISTS idx_rate_events_key ON rate_events(key, bucket, ts);
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_status ON ingest_jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_document ON ingest_jobs(document_id);
 """
 
 
@@ -565,6 +585,111 @@ class Store:
         if usage_cutoff is not None:
             out["usage"] = len(self._run("DELETE FROM usage_events WHERE ts < ? RETURNING id", (usage_cutoff,)))
         return out
+
+    # ---------- ingestion jobs (Phase 1 · PR 1) ----------
+    INGEST_ACTIVE = ("queued", "processing")
+    INGEST_DONE = ("ready", "failed", "cancelled")
+
+    @staticmethod
+    def _job_dict(row) -> dict:
+        d = dict(row)
+        d["result"] = _load(d.get("result"))
+        d["options"] = _load(d.get("options")) or {}
+        return d
+
+    def create_ingest_job(self, job_id: str, document_id: str, workspace_id: str, user_id,
+                          filename: str, file_type: str, original_path: str, content_hash: str,
+                          chunk_size: int = 1000, chunk_overlap: int = 200, options: dict | None = None) -> dict:
+        self._run("INSERT INTO ingest_jobs (id, document_id, workspace_id, user_id, filename, file_type, "
+                  "original_path, chunk_size, chunk_overlap, status, stage, progress, attempts, "
+                  "cancel_requested, content_hash, options, created_at) "
+                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (job_id, document_id, workspace_id, user_id, filename, file_type, original_path,
+                   int(chunk_size), int(chunk_overlap), "queued", "queued", 0, 0, 0, content_hash,
+                   _dump(options or {}), time.time()))
+        return self.get_ingest_job(job_id)
+
+    def get_ingest_job(self, job_id: str) -> dict | None:
+        rows = self._run("SELECT * FROM ingest_jobs WHERE id = ?", (job_id,))
+        return self._job_dict(rows[0]) if rows else None
+
+    def list_ingest_jobs(self, status: str | None = None, workspace_id: str | None = None,
+                         document_id: str | None = None, active_only: bool = False,
+                         limit: int = 100) -> list[dict]:
+        where, params = [], []
+        if active_only:
+            where.append("status IN ('queued', 'processing')")
+        elif status:
+            where.append("status = ?"); params.append(status)
+        if workspace_id:
+            where.append("workspace_id = ?"); params.append(workspace_id)
+        if document_id:
+            where.append("document_id = ?"); params.append(document_id)
+        sql = "SELECT * FROM ingest_jobs" + (" WHERE " + " AND ".join(where) if where else "")
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        return [self._job_dict(r) for r in self._run(sql, (*params, limit))]
+
+    def claim_next_ingest_job(self) -> dict | None:
+        """Atomically move the oldest queued job to processing and return it."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM ingest_jobs WHERE status = 'queued' ORDER BY created_at LIMIT 1").fetchall()
+            if not rows:
+                return None
+            job = self._job_dict(rows[0])
+            self._db.execute("UPDATE ingest_jobs SET status = 'processing', started_at = ?, "
+                             "attempts = attempts + 1, stage = 'starting', progress = 1 WHERE id = ?",
+                             (time.time(), job["id"]))
+            self._db.commit()
+            job["status"], job["stage"], job["progress"] = "processing", "starting", 1
+            job["attempts"] = int(job.get("attempts") or 0) + 1
+            return job
+
+    def update_ingest_job(self, job_id: str, **fields) -> dict | None:
+        allowed = {"status", "stage", "progress", "error", "cancel_requested", "result",
+                   "started_at", "finished_at", "attempts"}
+        sets, params = [], []
+        for key, value in fields.items():
+            if key not in allowed:
+                raise ValueError(f"cannot update ingest job field {key!r}")
+            sets.append(f"{key} = ?")
+            if key == "result" and isinstance(value, (dict, list)):
+                value = _dump(value)
+            params.append(int(value) if key == "cancel_requested" else value)
+        if sets:
+            params.append(job_id)
+            self._run(f"UPDATE ingest_jobs SET {', '.join(sets)} WHERE id = ?", params)
+        return self.get_ingest_job(job_id)
+
+    def requeue_stuck_ingest_jobs(self) -> int:
+        rows = self._run("UPDATE ingest_jobs SET status = 'queued', stage = 'queued', progress = 0, "
+                         "error = NULL WHERE status = 'processing' RETURNING id")
+        return len(rows)
+
+    def retry_ingest_job(self, job_id: str) -> dict | None:
+        self._run("UPDATE ingest_jobs SET status = 'queued', stage = 'queued', progress = 0, error = NULL, "
+                  "result = NULL, cancel_requested = 0, started_at = NULL, finished_at = NULL WHERE id = ?",
+                  (job_id,))
+        return self.get_ingest_job(job_id)
+
+    def cancel_ingest_job(self, job_id: str) -> dict | None:
+        """Cancel a queued job right away; ask the worker to stop a running one."""
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM ingest_jobs WHERE id = ?", (job_id,)).fetchall()
+            if not rows:
+                return None
+            job = self._job_dict(rows[0])
+            if job["status"] == "queued":
+                self._db.execute("UPDATE ingest_jobs SET status = 'cancelled', stage = 'cancelled', "
+                                 "cancel_requested = 1, finished_at = ? WHERE id = ?", (time.time(), job_id))
+            elif job["status"] == "processing":
+                self._db.execute("UPDATE ingest_jobs SET cancel_requested = 1 WHERE id = ?", (job_id,))
+            self._db.commit()
+        return self.get_ingest_job(job_id)
+
+    def delete_ingest_jobs_for_document(self, document_id: str) -> int:
+        rows = self._run("DELETE FROM ingest_jobs WHERE document_id = ? RETURNING id", (document_id,))
+        return len(rows)
 
     # ---------- dashboard ----------
     def stats(self) -> dict:

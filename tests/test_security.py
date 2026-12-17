@@ -4,7 +4,10 @@ from pathlib import Path
 
 
 def _upload(client, name="a.txt", text="Some text about statins and LDL cholesterol.", **kw):
-    return client.post("/upload/", files={"file": (name, io.BytesIO(text.encode()), "text/plain")}, **kw)
+    from helpers import wait_upload
+    response = client.post("/upload/", files={"file": (name, io.BytesIO(text.encode()), "text/plain")}, **kw)
+    wait_upload(client, response)
+    return response
 
 
 def test_too_long_question_is_rejected(client, mock_llm, monkeypatch):

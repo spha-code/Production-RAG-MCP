@@ -6,9 +6,11 @@ from backend.gemini_llm import WEB_RULES, build_prompt
 
 
 def upload(client, name, text):
+    from helpers import wait_upload
     r = client.post("/upload/", files={"file": (name, io.BytesIO(text.encode()), "text/plain")},
                     data={"chunk_size": 500, "chunk_overlap": 50})
     assert r.status_code == 200
+    wait_upload(client, r)
     return r.json()["document_id"]
 
 

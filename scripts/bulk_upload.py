@@ -26,8 +26,11 @@ def upload_folder(folder: Path, post, recursive: bool = False) -> dict[str, list
         with path.open("rb") as f:
             res = post("/upload/", files={"file": (path.name, f)})
         if res.status_code == 200:
-            chunks = res.json().get("total_chunks")
-            print(f"  uploaded   {path.name} ({chunks} chunks)")
+            body = res.json()
+            if body.get("job_id") and body.get("total_chunks") is None:
+                print(f"  uploaded   {path.name} (queued for indexing, job {body['job_id']})")
+            else:
+                print(f"  uploaded   {path.name} ({body.get('total_chunks')} chunks)")
             report["uploaded"].append(path.name)
         elif res.status_code == 409:
             print(f"  duplicate  {path.name}: {res.json()['detail']['message']}")
