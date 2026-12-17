@@ -281,6 +281,12 @@ def documents(request: Request):
             for d, m in documents_metadata.items()]
 
 
+@router.get("/jobs")
+def ingest_jobs(request: Request, status: str | None = None, limit: int = 100):
+    """Recent background ingestion jobs across all workspaces (Phase 1)."""
+    return request.app.state.store.list_ingest_jobs(status=status, limit=min(max(limit, 1), 500))
+
+
 class AgentAssignment(BaseModel):
     agent: str | None = None   # None or "" = back to filename rules
 

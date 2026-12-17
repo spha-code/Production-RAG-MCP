@@ -248,8 +248,11 @@ async function showTrace(id) {
 
 // ---------- documents & agents ----------
 async function showDocuments() {
-    agents = await (await fetch(`${API}/agents`)).json();
-    const docs = await (await api('/admin/documents')).json();
+    agents = await (await api('/agents')).json();
+    const [docs, jobs] = await Promise.all([
+        api('/admin/documents').then(r => r.json()),
+        api('/admin/jobs?limit=40').then(r => r.json()),
+    ]);
     const rows = docs.map(d => {
         const select = el('select', {},
             el('option', { value: '' }, '(by filename rules)'),
@@ -267,11 +270,42 @@ async function showDocuments() {
         return el('tr', {}, el('td', {}, d.filename), el('td', {}, d.total_chunks ?? ''),
                   el('td', {}, el('span', { class: 'pill agent' }, d.agent)), el('td', {}, select));
     });
-    fill($('detail'), 
+    const jobRows = jobs.map(j => {
+        const actions = el('div', { class: 'row-actions' });
+        const act = async (path) => {
+            try { await api(path, { method: 'POST' }); showError(null); await showDocuments(); }
+            catch (err) { showError(err); }
+        };
+        if (j.status === 'failed' || j.status === 'cancelled') {
+            actions.appendChild(el('button', {
+                onclick: () => act(`/upload/jobs/${encodeURIComponent(j.id)}/retry`) }, 'Retry'));
+        }
+        if (j.status === 'queued' || j.status === 'processing') {
+            actions.appendChild(el('button', {
+                onclick: () => act(`/upload/jobs/${encodeURIComponent(j.id)}/cancel`) }, 'Cancel'));
+        }
+        const pillClass = j.status === 'ready' ? 'ok'
+            : (j.status === 'failed' || j.status === 'cancelled') ? 'error' : '';
+        return el('tr', {},
+            el('td', {}, when(j.created_at)),
+            el('td', {}, j.filename || '-'),
+            el('td', {}, j.workspace_id || '-'),
+            el('td', {}, el('span', { class: `pill ${pillClass}` }, j.status)),
+            el('td', { class: 'num' }, `${Math.round(j.progress || 0)}%`),
+            el('td', { class: 'audit-detail' }, j.error ? j.error.slice(0, 90) : (j.stage || '')),
+            el('td', {}, actions));
+    });
+    fill($('detail'),
         el('h2', {}, 'Documents & Agents'),
-        el('p', { class: 'hint' }, 'Each specialist agent searches only its own documents. Documents are assigned by filename rules in agents.json, or here by hand.'),
+        el('p', { class: 'hint' }, 'Each specialist agent searches only its own documents. Documents are assigned by filename rules in agents.json, or here by hand. Uploads are extracted, chunked and embedded in the background; failed jobs keep their file and can be retried.'),
         el('ul', {}, ...agents.map(a => el('li', {}, el('b', {}, a.name), ` (${a.id}, ${a.documents} docs): ${a.description}`))),
-        el('table', { class: 'docs' }, el('tr', {}, el('th', {}, 'File'), el('th', {}, 'Chunks'), el('th', {}, 'Agent'), el('th', {}, 'Assign')), ...rows));
+        el('h3', {}, `Documents (${docs.length})`),
+        el('table', { class: 'docs' }, el('tr', {}, el('th', {}, 'File'), el('th', {}, 'Chunks'), el('th', {}, 'Agent'), el('th', {}, 'Assign')), ...rows),
+        el('h3', {}, `Ingestion jobs (${jobs.length})`),
+        jobs.length ? el('table', { class: 'docs' },
+            el('tr', {}, el('th', {}, 'When'), el('th', {}, 'File'), el('th', {}, 'Workspace'), el('th', {}, 'Status'),
+                el('th', { class: 'num' }, 'Progress'), el('th', {}, 'Stage / error'), el('th', {}, 'Actions')),
+            ...jobRows) : el('p', { class: 'hint' }, 'No ingestion jobs yet.'));
 }
 
 // ---------- evaluation (RAGAS) ----------

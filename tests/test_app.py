@@ -4,7 +4,7 @@ import io
 import json
 from fastapi.testclient import TestClient
 
-from helpers import sign_in
+from helpers import sign_in, upload_file
 
 from backend import reranker
 from backend.app import app
@@ -112,9 +112,7 @@ def test_cached_general_answer_is_not_replayed_once_a_document_covers_it(client,
     first = client.post("/chat", json={"query": question})
     assert first.json()["mode"] == "general"          # nothing uploaded yet
 
-    client.post("/upload/", files={"file": ("water.txt", io.BytesIO(
-        "Pure water boils at 100 degrees Celsius at sea level pressure.".encode()), "text/plain")},
-        data={"chunk_size": 500, "chunk_overlap": 50})
+    upload_file(client, "water.txt", b"Pure water boils at 100 degrees Celsius at sea level pressure.")
 
     second = client.post("/chat", json={"query": question})
     assert second.json()["cached"] is False           # stale general answer skipped
@@ -141,17 +139,7 @@ def test_restart_purges_cached_refusals(tmp_path, monkeypatch, mock_llm):
 
 
 def test_chat_reports_sources_when_documents_are_used(client, mock_llm):
-    client.post(
-        "/upload/",
-        files={
-            "file": (
-                "ibuprofen.txt",
-                io.BytesIO(b"Ibuprofen adult dose is 200-400 mg every 4 to 6 hours."),
-                "text/plain",
-            )
-        },
-        data={"chunk_size": 500, "chunk_overlap": 50},
-    )
+    upload_file(client, "ibuprofen.txt", b"Ibuprofen adult dose is 200-400 mg every 4 to 6 hours.")
     data = client.post("/chat", json={"query": "What is the ibuprofen dose?", "k": 1}).json()
 
     assert data["mode"] == "rag"
@@ -172,17 +160,7 @@ def test_chat_reports_general_mode_without_documents(client, mock_llm):
 
 
 def test_cache_hit_replays_mode_and_sources(client, mock_llm):
-    client.post(
-        "/upload/",
-        files={
-            "file": (
-                "ibuprofen.txt",
-                io.BytesIO(b"Ibuprofen adult dose is 200-400 mg every 4 to 6 hours."),
-                "text/plain",
-            )
-        },
-        data={"chunk_size": 500, "chunk_overlap": 50},
-    )
+    upload_file(client, "ibuprofen.txt", b"Ibuprofen adult dose is 200-400 mg every 4 to 6 hours.")
     question = "What is the ibuprofen dose?"
     first = client.post("/chat", json={"query": question, "k": 1}).json()
     second = client.post("/chat", json={"query": question, "k": 1}).json()
@@ -255,11 +233,7 @@ def test_restart_forgets_only_answers_that_used_the_changed_document(tmp_path, m
         sign_in(first)
 
         def upload(name, text):
-            return first.post(
-                "/upload/",
-                files={"file": (name, io.BytesIO(text.encode()), "text/plain")},
-                data={"chunk_size": 500, "chunk_overlap": 50},
-            ).json()["document_id"]
+            return upload_file(first, name, text.encode()).json()["document_id"]
 
         ibuprofen_id = upload(
             "ibuprofen.txt", "Ibuprofen adult dose is 200-400 mg every 4 to 6 hours."
@@ -286,17 +260,7 @@ def test_restart_forgets_only_answers_that_used_the_changed_document(tmp_path, m
 
 
 def _upload_ibuprofen(client):
-    return client.post(
-        "/upload/",
-        files={
-            "file": (
-                "ibuprofen.txt",
-                io.BytesIO(b"Ibuprofen adult dose is 200-400 mg every 4 to 6 hours."),
-                "text/plain",
-            )
-        },
-        data={"chunk_size": 500, "chunk_overlap": 50},
-    )
+    return upload_file(client, "ibuprofen.txt", b"Ibuprofen adult dose is 200-400 mg every 4 to 6 hours.")
 
 
 def test_search_returns_hits_without_calling_the_llm(client, mock_llm):
@@ -376,11 +340,7 @@ def test_model_is_told_which_file_each_excerpt_came_from(client, mock_llm):
 
 
 def _upload_text(client, name: str, text: str):
-    return client.post(
-        "/upload/",
-        files={"file": (name, io.BytesIO(text.encode()), "text/plain")},
-        data={"chunk_size": 500, "chunk_overlap": 50},
-    )
+    return upload_file(client, name, text.encode())
 
 
 def test_duplicate_upload_with_another_name_is_rejected(client):

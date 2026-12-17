@@ -13,9 +13,12 @@ def admin_key(monkeypatch):
 
 
 def upload(client, name, text):
+    from helpers import wait_upload
     r = client.post("/upload/", files={"file": (name, io.BytesIO(text.encode()), "text/plain")},
                     data={"chunk_size": 500, "chunk_overlap": 50})
     assert r.status_code == 200
+    _, job = wait_upload(client, r)
+    assert job and job["status"] == "ready", job
     return r.json()["document_id"]
 
 

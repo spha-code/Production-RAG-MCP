@@ -296,7 +296,37 @@ async function uploadSingleFile(file, index) {
             return;
         }
 
-        if (statusEl) {
+        const submitted = await res.json().catch(() => ({}));
+        if (submitted.job_id) {
+            // Indexing runs in the background: poll the job and show its stage/progress.
+            for (;;) {
+                const jobRes = await fetch(
+                    `${API_BASE}/upload/jobs/${encodeURIComponent(submitted.job_id)}`,
+                    { credentials: 'same-origin' });
+                if (!jobRes.ok) break;
+                const job = await jobRes.json();
+                if (job.status === 'ready') {
+                    if (statusEl) {
+                        const chunks = job.result ? job.result.total_chunks : '';
+                        statusEl.className = 'file-status status-success';
+                        statusEl.textContent = chunks ? `Success (${chunks} chunks)` : 'Success';
+                    }
+                    break;
+                }
+                if (job.status === 'failed' || job.status === 'cancelled') {
+                    if (statusEl) {
+                        statusEl.className = 'file-status status-error';
+                        statusEl.textContent = job.status === 'cancelled' ? 'Cancelled' : (job.error || 'Indexing failed');
+                    }
+                    break;
+                }
+                if (statusEl) {
+                    statusEl.className = 'file-status status-uploading';
+                    statusEl.textContent = `${job.stage || 'queued'} ${Math.round(job.progress || 0)}%`;
+                }
+                await new Promise(resolve => setTimeout(resolve, 600));
+            }
+        } else if (statusEl) {
             statusEl.className = 'file-status status-success';
             statusEl.textContent = 'Success';
         }
@@ -583,6 +613,7 @@ async function loadDocumentLibrary() {
         lastDocs = docs;
         if (docCount) docCount.textContent = docs.length;
         renderDocumentList(docs, listEl);
+        loadActiveJobs();
     } catch (e) {
         console.error("Library load failed", e);
         if (listEl) {
@@ -608,7 +639,43 @@ async function loadDocumentLibrary() {
     }
 }
 
-const DOC_ICONS = { pdf: '📕', docx: '📘', txt: '📄', md: '📝', csv: '📊' };
+const DOC_ICONS = { pdf: '📕', docx: '📘', txt: '📄', md: '📝', csv: '📊', xlsx: '📗', pptx: '📙', html: '🌐', htm: '🌐' };
+
+// Background ingestion jobs still queued/processing in this workspace: show
+// them at the top of the library and refresh until they finish.
+let activeJobsTimer = null;
+async function loadActiveJobs() {
+    const listEl = document.getElementById('docList');
+    if (!listEl) return;
+    clearTimeout(activeJobsTimer);
+    try {
+        const res = await fetch(`${API_BASE}/upload/jobs?active=1${currentWorkspaceId ? `&workspace_id=${encodeURIComponent(currentWorkspaceId)}` : ''}`,
+                                { credentials: 'same-origin' });
+        if (!res.ok) return;
+        const jobs = await res.json();
+        listEl.querySelectorAll('.job-row').forEach(row => row.remove());
+        if (!jobs.length) return;
+        const rows = jobs.map(job => {
+            const row = document.createElement('div');
+            row.className = 'doc-row job-row';
+            const icon = document.createElement('div');
+            icon.className = 'doc-icon';
+            icon.textContent = '⏳';
+            const body = document.createElement('div');
+            body.className = 'doc-body';
+            const title = document.createElement('h3');
+            title.textContent = job.filename || job.document_id;
+            const meta = document.createElement('div');
+            meta.className = 'doc-meta';
+            meta.textContent = `Indexing · ${job.stage || job.status} ${Math.round(job.progress || 0)}%`;
+            body.append(title, meta);
+            row.append(icon, body);
+            return row;
+        });
+        listEl.prepend(...rows);
+        activeJobsTimer = setTimeout(loadDocumentLibrary, 2000);
+    } catch (e) { /* the library load already reports outages */ }
+}
 
 function renderDocumentList(docs, container) {
     if (!container) return;

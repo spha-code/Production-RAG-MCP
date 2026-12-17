@@ -1,3 +1,4 @@
+import hashlib
 import os
 import time
 from contextlib import asynccontextmanager
@@ -21,6 +22,7 @@ import threading
 from fastapi.responses import StreamingResponse
 from backend import audit, auth, privacy, reranker, semantic_cache, usage, web_search
 from backend.agents import GENERAL, documents_of, load_agents, route
+from backend.ingestion import IngestionWorker
 from backend.store import Store
 from backend.tracing import NoTrace, Trace
 from backend import security
@@ -332,6 +334,10 @@ async def lifespan(app: FastAPI):
     app.state.store.ensure_default_workspace()
     app.state.store.prune_auth_sessions()
     prune_old_data(app.state.store, "startup")
+    # Document folders that belong to unfinished/failed ingest jobs are handled
+    # by the background worker (or await a manual retry), not by startup reindex.
+    pending_ingest_docs = {job["document_id"] for job in app.state.store.list_ingest_jobs(limit=100000)
+                           if job.get("status") != "ready"}
     if app.state.store.count_users() == 0:
         print("🔐 No accounts yet — open /admin.html to create the owner account")
     # Specialist agents (agents.json) and their description embeddings for routing
@@ -387,6 +393,7 @@ async def lifespan(app: FastAPI):
     if docs_path.exists():
         for doc_folder in docs_path.glob("*"):
             if not doc_folder.is_dir(): continue
+            if doc_folder.name in pending_ingest_docs: continue
             try:
                 original_file = None
                 for ext in (".txt", ".md", ".pdf", ".docx", ".csv"):
@@ -412,6 +419,9 @@ async def lifespan(app: FastAPI):
                     if key not in meta:
                         meta[key] = default
                         meta_changed = True
+                if "content_hash" not in meta:
+                    meta["content_hash"] = hashlib.sha256(original_file.read_bytes()).hexdigest()
+                    meta_changed = True
                 # The stored file is "original.pdf"; chunks must carry the real name.
                 filename = meta.get("filename") or original_file.name
                 result = process_document_sync(
@@ -457,6 +467,8 @@ async def lifespan(app: FastAPI):
                 meta["workspace_id"] = meta.get("workspace_id") or "default"
                 meta["visibility"] = meta.get("visibility") or "workspace"
                 meta["uploaded_by"] = meta.get("uploaded_by")
+                meta["content_hash"] = meta.get("content_hash") or hashlib.sha256(
+                    original_file.read_bytes()).hexdigest()
                 meta_file.write_text(json.dumps(meta, indent=2))
                 documents_metadata[doc_folder.name] = meta
                 if content_changed:
@@ -506,16 +518,26 @@ async def lifespan(app: FastAPI):
     else:
         print(f"♻️ Keeping answer cache ({app.state.cache.count()} cached answers)")
 
+    # Background ingestion: pick up queued jobs (and jobs interrupted by a restart).
+    app.state.ingest = IngestionWorker(app)
+    app.state.ingest.start()
+
     print("🚀 Application startup complete")
     try:
         yield
     finally:
+        app.state.ingest.stop()
         app.state.store.close()
-        # Chroma's persistent client keeps SQLite/HNSW file handles and caches
-        # the system process-wide; release them on shutdown (also lets repeated
-        # app starts in one process, e.g. tests, stay below OS handle limits).
+        # Stop Chroma's per-path system so SQLite/HNSW handles are released and
+        # the cached system is forgotten (also lets repeated app starts in one
+        # process, e.g. tests, stay below OS handle limits without stale state).
         try:
-            app.state.chroma.clear_system_cache()
+            chroma = app.state.chroma
+            identifier = getattr(chroma, "_identifier", None)
+            chroma._system.stop()
+            if identifier is not None:
+                from chromadb.api.shared_system_client import SharedSystemClient
+                SharedSystemClient._identifier_to_system.pop(identifier, None)
         except Exception:
             pass
         app.state.instance_lock.release()

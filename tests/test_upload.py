@@ -1,6 +1,7 @@
 # tests/test_upload.py
 import io
 
+from helpers import wait_for_job, wait_upload
 from scripts.bulk_upload import upload_folder
 
 TEXT = b"Ibuprofen typical adult dose is 200-400 mg every 4 to 6 hours."
@@ -8,16 +9,22 @@ TEXT = b"Ibuprofen typical adult dose is 200-400 mg every 4 to 6 hours."
 
 def upload(client, content=TEXT, name="ibuprofen.txt"):
     files = {"file": (name, io.BytesIO(content), "text/plain")}
-    return client.post("/upload/", files=files, data={"chunk_size": 500, "chunk_overlap": 50})
+    response = client.post("/upload/", files=files, data={"chunk_size": 500, "chunk_overlap": 50})
+    wait_upload(client, response)
+    return response
 
 
 def test_upload_text_file(client):
     response = upload(client)
     assert response.status_code == 200
     data = response.json()
-    assert data["status"] == "success"
+    assert data["status"] == "queued"
     assert data["filename"] == "ibuprofen.txt"
-    assert data["total_chunks"] == 1
+    assert data["job_id"]
+    job = wait_for_job(client, data["job_id"])
+    assert job["status"] == "ready" and job["progress"] == 100
+    assert job["result"]["total_chunks"] == 1
+    assert client.get("/upload/documents").json()["total_documents"] == 1
 
 
 def test_upload_is_searchable_immediately(client, mock_llm):
@@ -91,6 +98,9 @@ def test_bulk_upload_uploads_folder_and_skips_duplicates(client, tmp_path):
     (folder / "notes.xyz").write_text("ignored: unsupported extension")
 
     report = upload_folder(folder, client.post)
+    for job in client.get("/upload/jobs", params={"workspace_id": "default"}).json():
+        if job["status"] in ("queued", "processing"):
+            wait_for_job(client, job["id"])
 
     assert report["uploaded"] == ["a-copy.txt", "b.md"]   # sorted: a-copy.txt comes first
     assert report["duplicate"] == ["a.txt"]
