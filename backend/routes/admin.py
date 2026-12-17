@@ -11,7 +11,9 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -285,6 +287,148 @@ def documents(request: Request):
 def ingest_jobs(request: Request, status: str | None = None, limit: int = 100):
     """Recent background ingestion jobs across all workspaces (Phase 1)."""
     return request.app.state.store.list_ingest_jobs(status=status, limit=min(max(limit, 1), 500))
+
+
+# ============================================================
+# CONNECTORS (Phase 1 · PR 2): URL crawl connectors with scheduled sync
+# ============================================================
+def _validate_connector(url: str | None = None, max_pages=None, schedule_minutes=None,
+                        visibility=None) -> None:
+    if url is not None:
+        parsed = urlparse(url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise HTTPException(400, "URL must be an http(s) URL")
+        if len(url) > 2000:
+            raise HTTPException(400, "URL is too long")
+    if max_pages is not None and not (1 <= int(max_pages) <= 100):
+        raise HTTPException(400, "max_pages must be between 1 and 100")
+    if schedule_minutes is not None and not (0 <= int(schedule_minutes) <= 10080):
+        raise HTTPException(400, "schedule_minutes must be between 0 (manual only) and 10080 (7 days)")
+    if visibility is not None and visibility not in ("workspace", "private"):
+        raise HTTPException(400, "visibility must be 'workspace' or 'private'")
+
+
+class ConnectorCreate(BaseModel):
+    name: str = ""
+    url: str
+    workspace_id: str = "default"
+    max_pages: int = 10
+    same_domain: bool = True
+    schedule_minutes: int = 0
+    visibility: str = "workspace"
+
+
+class ConnectorUpdate(BaseModel):
+    name: str | None = None
+    url: str | None = None
+    max_pages: int | None = None
+    same_domain: bool | None = None
+    schedule_minutes: int | None = None
+    visibility: str | None = None
+    enabled: bool | None = None
+
+
+def _connector_out(store, connector: dict) -> dict:
+    workspace = store.get_workspace(connector["workspace_id"])
+    pages = store.list_connector_pages(connector["id"])
+    return {**connector, "workspace_name": (workspace or {}).get("name") or connector["workspace_id"],
+            "page_count": len(pages)}
+
+
+@router.get("/connectors")
+def list_connectors(request: Request, workspace_id: str | None = None):
+    store = request.app.state.store
+    return [_connector_out(store, c) for c in store.list_connectors(workspace_id)]
+
+
+@router.post("/connectors")
+def create_connector(body: ConnectorCreate, request: Request):
+    store = request.app.state.store
+    _validate_connector(body.url, body.max_pages, body.schedule_minutes, body.visibility)
+    if not store.get_workspace(body.workspace_id):
+        raise HTTPException(400, f"Unknown workspace '{body.workspace_id}'")
+    name = (body.name or "").strip()[:80] or urlparse(body.url).netloc
+    actor = auth.actor_from_request(request)
+    connector = store.create_connector(
+        uuid.uuid4().hex, body.workspace_id, actor.get("id") if actor else None, name,
+        body.url.strip(), body.max_pages, body.same_domain, body.schedule_minutes, body.visibility)
+    audit.log(store, actor, "connector.create", target=connector["id"],
+              detail={"url": connector["url"], "schedule_minutes": connector["schedule_minutes"]},
+              workspace_id=connector["workspace_id"])
+    return _connector_out(store, connector)
+
+
+@router.put("/connectors/{connector_id}")
+def update_connector(connector_id: str, body: ConnectorUpdate, request: Request):
+    store = request.app.state.store
+    current = store.get_connector(connector_id)
+    if not current:
+        raise HTTPException(404, "Connector not found")
+    _validate_connector(body.url, body.max_pages, body.schedule_minutes, body.visibility)
+    fields = {k: getattr(body, k) for k in ("name", "url", "max_pages", "same_domain",
+                                             "schedule_minutes", "visibility", "enabled")
+              if getattr(body, k) is not None}
+    if "name" in fields:
+        fields["name"] = fields["name"].strip()[:80] or current["name"]
+    if "url" in fields:
+        fields["url"] = fields["url"].strip()
+    if "url" in fields or "schedule_minutes" in fields:
+        fields["next_sync_at"] = None
+    updated = store.update_connector(connector_id, **fields)
+    audit.log(store, auth.actor_from_request(request), "connector.update", target=connector_id,
+              detail={k: v for k, v in fields.items() if k != "next_sync_at"},
+              workspace_id=current["workspace_id"])
+    if fields.get("enabled"):
+        request.app.state.connectors.notify()
+    return _connector_out(store, updated)
+
+
+@router.delete("/connectors/{connector_id}")
+def delete_connector(connector_id: str, request: Request):
+    store = request.app.state.store
+    current = store.get_connector(connector_id)
+    if not current:
+        raise HTTPException(404, "Connector not found")
+    pages = store.list_connector_pages(connector_id)
+    store.delete_connector(connector_id)
+    # Remove synced documents that no other connector still tracks.
+    from backend.routes import upload as upload_routes
+    for page in pages:
+        doc_id = page.get("document_id")
+        if not doc_id:
+            continue
+        still_used = any(p.get("document_id") == doc_id
+                         for other in store.list_connectors()
+                         for p in store.list_connector_pages(other["id"]))
+        if not still_used:
+            upload_routes.remove_document(request.app, doc_id)
+    audit.log(store, auth.actor_from_request(request), "connector.delete", target=connector_id,
+              detail={"name": current["name"], "url": current["url"]},
+              workspace_id=current["workspace_id"])
+    return {"deleted": connector_id}
+
+
+@router.post("/connectors/{connector_id}/sync")
+def sync_connector_now(connector_id: str, request: Request):
+    store = request.app.state.store
+    current = store.get_connector(connector_id)
+    if not current:
+        raise HTTPException(404, "Connector not found")
+    if current["status"] in ("queued", "running"):
+        raise HTTPException(409, "Connector sync is already queued or running")
+    updated = store.update_connector(connector_id, status="queued", last_error=None)
+    request.app.state.connectors.notify()
+    audit.log(store, auth.actor_from_request(request), "connector.sync", target=connector_id,
+              detail={"name": current["name"]}, workspace_id=current["workspace_id"])
+    return _connector_out(store, updated)
+
+
+@router.get("/connectors/{connector_id}/pages")
+def connector_pages(connector_id: str, request: Request):
+    store = request.app.state.store
+    if not store.get_connector(connector_id):
+        raise HTTPException(404, "Connector not found")
+    return store.list_connector_pages(connector_id)
 
 
 class AgentAssignment(BaseModel):

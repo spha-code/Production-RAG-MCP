@@ -157,6 +157,10 @@ class IngestionWorker:
                 "workspace_id": workspace,
                 "uploaded_by": job.get("user_id"),
                 "visibility": options.get("visibility") or "workspace",
+                # Connector-synced pages carry their source URL / connector.
+                **({"source_url": options["source_url"]} if options.get("source_url") else {}),
+                **({"connector_id": options["connector_id"]} if options.get("connector_id") else {}),
+                **({"connector_name": options["connector_name"]} if options.get("connector_name") else {}),
             }
             store.update_ingest_job(job_id, stage="embedding", progress=35)
 
