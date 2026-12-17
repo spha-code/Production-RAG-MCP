@@ -26,6 +26,7 @@ from backend.agents import GENERAL, documents_of, load_agents, route
 from backend.connectors import ConnectorManager
 from backend.ingestion import IngestionWorker
 from backend.store import Store
+from backend.vector_store import open_vector_store
 from backend.tracing import NoTrace, Trace
 from backend import security
 from fastapi import Depends
@@ -386,6 +387,15 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(f"Document storage is not available: {exc}") from exc
     print(f"Document storage: {app.state.storage.describe()}")
 
+    # Vector store: Chroma (default, ./chroma) or PostgreSQL + pgvector when
+    # VECTOR_BACKEND=pgvector. Fail fast before loading the embedding models.
+    try:
+        app.state.vector_backend, app.state.chroma = open_vector_store()
+    except Exception as exc:
+        app.state.instance_lock.release()
+        raise RuntimeError(f"Vector store is not available: {exc}") from exc
+    print(f"Vector store: {'pgvector (PostgreSQL)' if app.state.vector_backend == 'pgvector' else 'Chroma (chroma/)'}")
+
     # 1. Load SentenceTransformer
     app.state.encoder = SentenceTransformer("all-MiniLM-L6-v2")
     print("✅ SentenceTransformer loaded")
@@ -420,12 +430,7 @@ async def lifespan(app: FastAPI):
         print("ℹ️ ADMIN_API_KEY is not set: /admin works for signed-in platform admins; "
               "document deletion stays open until accounts or a key are configured")
     
-    # 2. Initialize ChromaDB
-    # Absolute path: Chroma caches clients per path string, so a relative
-    # "./chroma" would keep pointing at the first folder it was opened in.
-    app.state.chroma = chromadb.PersistentClient(path=str(pathlib.Path("chroma").resolve()))
-    
-    # 3. Get or create collection
+    # 2. Get or create the vector collection (Chroma or pgvector; opened above)
     try:
         app.state.collection = app.state.chroma.get_collection("docs")
         print(f"📚 Loaded existing collection with {app.state.collection.count()} documents")
@@ -434,7 +439,7 @@ async def lifespan(app: FastAPI):
             name="docs",
             metadata={"hnsw:space": "cosine"}
         )
-        print("📚 Created new optimized collection (hnsw:space=cosine)")
+        print(f"📚 Created new {app.state.vector_backend} collection (cosine)")
     
     # 4. Seed only if empty
     if app.state.collection.count() == 0:
@@ -599,16 +604,19 @@ async def lifespan(app: FastAPI):
         app.state.connectors.stop()
         app.state.ingest.stop()
         app.state.store.close()
-        # Stop Chroma's per-path system so SQLite/HNSW handles are released and
-        # the cached system is forgotten (also lets repeated app starts in one
-        # process, e.g. tests, stay below OS handle limits without stale state).
+        # Close the vector backend. For Chroma, stop its per-path system so
+        # SQLite/HNSW handles are released and the cached system is forgotten
+        # (repeated app starts in one process then stay below OS handle limits).
         try:
             chroma = app.state.chroma
-            identifier = getattr(chroma, "_identifier", None)
-            chroma._system.stop()
-            if identifier is not None:
-                from chromadb.api.shared_system_client import SharedSystemClient
-                SharedSystemClient._identifier_to_system.pop(identifier, None)
+            if getattr(app.state, "vector_backend", "chroma") == "pgvector":
+                chroma.close()
+            else:
+                identifier = getattr(chroma, "_identifier", None)
+                chroma._system.stop()
+                if identifier is not None:
+                    from chromadb.api.shared_system_client import SharedSystemClient
+                    SharedSystemClient._identifier_to_system.pop(identifier, None)
         except Exception:
             pass
         app.state.instance_lock.release()
@@ -1165,6 +1173,7 @@ async def health_check():
         "hybrid": rerank_enabled() and hybrid_enabled(),
         "web_search": web_search_enabled(),
         "llm_provider": llm_provider(),
+        "vector_backend": getattr(app.state, "vector_backend", "chroma"),
         "chroma_count": app.state.collection.count() if hasattr(app.state, 'collection') else 0,
         "ingest_queue": store.ingest_queue_counts() if store else {"queued": 0, "processing": 0},
         "uptime": time.time() - app.state.start_time if hasattr(app.state, 'start_time') else 0
