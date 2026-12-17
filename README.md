@@ -204,6 +204,15 @@ uv run pytest
 
 Each test runs the real app in a temporary folder, so your `chroma/` and `documents/` are never touched. Gemini is mocked, so no API key or network is needed.
 
+**End-to-end (Playwright)** — drives the real web UI in headless Chromium against the dev server on a fresh temporary data folder; no LLM key needed (uses library answers, the calculator tool, upload/ingestion, admin pages, metrics and share links):
+
+```bash
+uv run playwright install chromium      # once
+uv run pytest tests_e2e -q
+```
+
+CI (`.github/workflows/ci-cd.yaml`) runs three jobs: `tests` (the unit/API suite above), `e2e` (Playwright against the dev server) and `docker` (builds the image and smoke-checks that it imports the app).
+
 ## Evaluating answers (RAGAS)
 
 The tests check that the code works; the evaluation checks how *good* the answers are. [RAGAS](https://docs.ragas.io) scores each answer from 0 to 1, using an LLM as the judge:

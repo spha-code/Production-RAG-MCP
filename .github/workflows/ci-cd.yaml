@@ -1,4 +1,4 @@
-name: CI – full stack smoke test
+name: CI – tests, E2E and Docker build
 
 on:
   push:
@@ -18,8 +18,7 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-          # Providing a cache-suffix helps avoid pruning conflicts
-          cache-suffix: "v1"
+          cache-suffix: "v2"
 
       - name: Set up Python 3.12
         run: uv python install 3.12
@@ -34,65 +33,56 @@ jobs:
           path: ~/.cache/huggingface
           key: hf-models-minilm-ms-marco-v1
 
-      - name: Unit and API tests (pytest, LLM mocked)
+      - name: Unit and API tests (pytest, LLM mocked, no network)
         env:
           PYTHONUTF8: "1"
         run: uv run pytest -q
 
-      - name: Start FastAPI (port 8000)
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          PYTHONPATH: .
-        run: |
-          # Use nohup and setsid to ensure the process isn't killed prematurely
-          # and redirect both stdout and stderr to the log file
-          nohup uv run python backend/app.py > fastapi.log 2>&1 &
-          echo $! > fastapi.pid
+  e2e:
+    runs-on: ubuntu-latest
 
-      - name: Start static file server (port 8080)
-        run: |
-          nohup python -m http.server 8080 --directory web > static.log 2>&1 &
-          echo $! > static.pid
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Wait for services
-        run: |
-          echo "Waiting for services to initialize..."
-          # Increased timeout to 120s to allow for model downloads/initialization
-          timeout 120s bash -c "until curl -s http://127.0.0.1:8000/upload/test; do sleep 2; done" || { 
-            echo "❌ FastAPI failed to start. Dumping logs:"
-            cat fastapi.log
-            exit 1; 
-          }
-          echo "✅ Services are ready."
-
-      - name: Upload + search test
-        run: |
-          echo "Testing File Upload..."
-          echo "GDPR applies to any company processing EU residents data." > test.txt
-          curl -f -F file=@test.txt http://127.0.0.1:8000/upload/
-          
-          echo "Testing AI Search/Chat..."
-          curl -f -X POST -H "Content-Type: application/json" \
-            -d '{"query":"What is GDPR?"}' http://127.0.0.1:8000/chat
-
-      - name: Stop Services (Cleanup)
-        if: always()
-        run: |
-          echo "Stopping background processes..."
-          # Kill the specific PIDs recorded earlier
-          [ -f fastapi.pid ] && kill $(cat fastapi.pid) || true
-          [ -f static.pid ] && kill $(cat static.pid) || true
-          
-          # Force kill anything still holding the ports to ensure uv cache can prune
-          sudo fuser -k 8000/tcp || true
-          sudo fuser -k 8080/tcp || true
-          sleep 2
-
-      - name: Upload Logs on Failure
-        if: failure()
-        uses: actions/upload-artifact@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
         with:
-          name: service-logs
-          path: |
-            fastapi.log
-            static.log
+          enable-cache: true
+          cache-suffix: "v2"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install project
+        run: uv sync --frozen --extra cpu
+
+      - name: Cache Hugging Face models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-models-minilm-ms-marco-v1
+
+      - name: Install Playwright (Chromium + system deps)
+        run: uv run playwright install --with-deps chromium
+
+      # Starts the real dev server on a fresh temp data folder (no LLM key needed:
+      # library answers, calculator tool, uploads/ingestion, admin, sharing).
+      - name: Playwright end-to-end tests
+        env:
+          PYTHONUTF8: "1"
+          E2E_PORT: "8011"
+        run: uv run pytest tests_e2e -q
+
+  docker:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image (validates Dockerfile incl. tesseract + uv.lock)
+        run: docker build -t production-rag-mcp:ci .
+
+      - name: Smoke-check the image imports the app
+        run: docker run --rm --entrypoint python production-rag-mcp:ci -c "import backend.app, backend.ingestion, backend.connectors, backend.tools; print('import ok')"
