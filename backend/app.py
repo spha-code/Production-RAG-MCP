@@ -14,12 +14,12 @@ import numpy as np
 
 # Module-style imports for Docker compatibility
 from backend.gemini_llm import (ask_llm, build_prompt, is_fallback_answer, is_llm_error, last_call,
-                                LLMError, llm_provider, needs_rewrite, retrieval_mode, rewrite_query,
-                                select_chunks, stream_llm)
+                                last_usage, LLMError, llm_provider, needs_rewrite, retrieval_mode,
+                                rewrite_query, select_chunks, stream_llm)
 import queue
 import threading
 from fastapi.responses import StreamingResponse
-from backend import auth, reranker, semantic_cache, web_search
+from backend import audit, auth, privacy, reranker, semantic_cache, usage, web_search
 from backend.agents import GENERAL, documents_of, load_agents, route
 from backend.store import Store
 from backend.tracing import NoTrace, Trace
@@ -44,6 +44,11 @@ RETRIEVAL_MAX_DISTANCE = 0.60
 
 def _flag(name: str) -> bool:
     return os.getenv(name, "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+def prune_old_data(store, reason: str = "startup") -> dict:
+    """Retention cleanup: old traces (+ feedback), audit log and usage events."""
+    return privacy.run_retention(store, reason)
 
 
 def rerank_enabled() -> bool:
@@ -326,6 +331,7 @@ async def lifespan(app: FastAPI):
         print(f"🧹 Removed {ghosts} session(s) that never got a message")
     app.state.store.ensure_default_workspace()
     app.state.store.prune_auth_sessions()
+    prune_old_data(app.state.store, "startup")
     if app.state.store.count_users() == 0:
         print("🔐 No accounts yet — open /admin.html to create the owner account")
     # Specialist agents (agents.json) and their description embeddings for routing
@@ -335,7 +341,7 @@ async def lifespan(app: FastAPI):
         if specialists else []
     app.state.agent_embeddings = {a.id: np.asarray(v) for a, v in zip(specialists, vectors)}
     print(f"🤖 Agents: {', '.join(app.state.agents)}")
-    app.state.rate_limiter = security.RateLimiter()
+    app.state.rate_limiter = security.RateLimiter(app.state.store)
     if not os.getenv("ADMIN_API_KEY"):
         print("ℹ️ ADMIN_API_KEY is not set: /admin works for signed-in platform admins; "
               "document deletion stays open until accounts or a key are configured")
@@ -587,6 +593,7 @@ def prepare_chat(req: ChatRequest, request: Request):
     actor = auth.require_actor(request)
     store = app.state.store
     workspace_id, role = auth.resolve_workspace(store, actor, req.workspace_id)
+    usage.check_quota(store, actor, workspace_id)        # daily request quota / cost budget
     legacy = req.thread_id if req.thread_id and req.thread_id != "default" else None
     requested = req.session_id or legacy
     if requested:
@@ -636,6 +643,8 @@ def run_chat(req: ChatRequest, actor: dict, workspace_id: str, role: str,
              requested_session: str | None = None, on_token=None) -> ChatResponse:
     """The traced chat pipeline; saves messages and the trace. on_token streams the answer."""
     store = app.state.store
+    started = time.time()
+    last_usage.clear()
     session_id = store.ensure_session(requested_session, title=req.query.strip(),
                                       user_id=actor.get("id"), workspace_id=workspace_id)
     trace = Trace("chat", session_id, input={"query": req.query, "k": req.k, "agent": req.agent,
@@ -658,6 +667,19 @@ def run_chat(req: ChatRequest, actor: dict, workspace_id: str, role: str,
     store.add_message(session_id, "assistant", resp.answer, trace.id)
     store.touch_session(session_id, resp.agent)
     store.save_trace(*trace.export(), workspace_id=workspace_id, user_id=actor.get("id"))
+
+    # Usage & cost (tokens from the provider, estimated cost) and the audit trail.
+    tokens_in = int(last_usage.get("input_tokens") or 0)
+    tokens_out = int(last_usage.get("output_tokens") or 0)
+    model = (last_call.get("model") or "") if (tokens_in or tokens_out) else ("cached" if resp.cached else "")
+    provider = (last_call.get("provider") or llm_provider()) if (tokens_in or tokens_out) else ""
+    cost = usage.estimate_cost(model, tokens_in, tokens_out)
+    store.add_usage(actor.get("id"), workspace_id, "chat", model, provider,
+                    tokens_in, tokens_out, cost, (time.time() - started) * 1000)
+    audit.log(store, actor, "chat.ask", target=trace.id,
+              detail={"mode": resp.mode, "cached": resp.cached, "agent": resp.agent,
+                      "query": privacy.redact(req.query.strip()[:200])},
+              workspace_id=workspace_id)
     return resp
 
 

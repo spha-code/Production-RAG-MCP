@@ -13,7 +13,6 @@ Settings (environment variables, read on every request so tests can change them)
 import hmac
 import os
 import time
-from collections import defaultdict, deque
 
 from fastapi import HTTPException, Request
 
@@ -46,23 +45,28 @@ def client_ip(request: Request) -> str:
 
 
 class RateLimiter:
-    """Sliding one-minute window per (client, bucket). In memory: fine for one backend process."""
+    """Sliding one-minute window per (client, bucket), stored in SQLite so limits
+    survive restarts and are shared by every backend process using the same DB.
+    (Swap for Redis when the deployment moves to several hosts.)"""
 
-    def __init__(self):
-        self._hits: dict[tuple[str, str], deque] = defaultdict(deque)
+    def __init__(self, store=None):
+        self._store = store
 
     def check(self, request: Request, bucket: str, per_minute: int) -> None:
         if per_minute <= 0:
             return
-        now = time.monotonic()
-        hits = self._hits[(client_ip(request), bucket)]
-        while hits and now - hits[0] > 60:
-            hits.popleft()
-        if len(hits) >= per_minute:
-            retry = int(60 - (now - hits[0])) + 1
+        if self._store is None:
+            raise RuntimeError("RateLimiter needs the Store")
+        key = client_ip(request)
+        now = time.time()
+        self._store.prune_rate_events(now - 3600)
+        count = self._store.count_rate_events(key, bucket, now - 60)
+        if count >= per_minute:
+            oldest = self._store.oldest_rate_event(key, bucket, now - 60)
+            retry = int(60 - (now - oldest)) + 1 if oldest is not None else 60
             raise HTTPException(429, f"Too many requests: limit is {per_minute} per minute. Retry in {retry} s.",
-                                headers={"Retry-After": str(retry)})
-        hits.append(now)
+                                headers={"Retry-After": str(max(1, retry))})
+        self._store.add_rate_event(key, bucket, now)
 
 
 def limit_chat(request: Request) -> None:
