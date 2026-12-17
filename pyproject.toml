@@ -5,6 +5,7 @@ description = "A Production-grade RAG system with MCP support"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "boto3>=1.45.3",
     "chardet>=5.2.0",
     "chromadb>=0.4.0",
     "ddgs>=9.16.1",
@@ -48,6 +49,7 @@ dev = [
     "playwright>=1.66.0",
     "pytest-playwright>=0.10.0",
     "fakeredis>=2.41.0",
+    "moto[s3]>=5.2.7",
 ]
 
 # PyTorch CPU index (no CUDA wheels)

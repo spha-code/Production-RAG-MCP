@@ -30,6 +30,8 @@ def no_web_search_by_default(monkeypatch):
     # suite. Tests for those backends opt in explicitly (test_postgres_store.py).
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("REDIS_URL", raising=False)
+    # Local document storage by default; S3 tests opt in explicitly.
+    monkeypatch.setenv("STORAGE_BACKEND", "local")
 
 
 def _prepare_tmp(tmp_path, monkeypatch):

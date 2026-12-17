@@ -17,7 +17,7 @@ from pypdf import PdfReader
 from docx import Document
 import chardet
 
-from backend import audit, auth, semantic_cache, security
+from backend import audit, auth, semantic_cache, security, storage
 from backend.agents import agent_of_document
 from fastapi import Depends
 from fastapi.concurrency import run_in_threadpool
@@ -265,22 +265,29 @@ def enrich_document_meta(doc_meta: Dict[str, Any]) -> None:
     if doc_meta.get("title") and doc_meta.get("preview"):
         return
     path_value = doc_meta.get("original_path")
-    if not path_value or not Path(path_value).exists():
+    if not path_value:
+        return
+    try:
+        docstore = storage.get_storage()
+        if not docstore.exists(path_value):
+            return
+        local_path = docstore.materialize(path_value)
+    except Exception:
         return
     file_type = doc_meta.get("file_type") or Path(path_value).suffix[1:]
     try:
-        text = extract_text(str(path_value), file_type)
+        text = extract_text(str(local_path), file_type)
     except Exception:
         return
     if not text.strip():
         return
-    doc_meta.setdefault("title", pdf_meta_title(path_value) if file_type == "pdf" else None)
+    doc_meta.setdefault("title", pdf_meta_title(str(local_path)) if file_type == "pdf" else None)
     if not doc_meta.get("title"):
         doc_meta["title"] = guess_title(text, file_type)
     doc_meta.setdefault("preview", preview_snippet(text))
     if file_type == "pdf":
         try:
-            doc_meta.setdefault("page_count", len(PdfReader(path_value).pages))
+            doc_meta.setdefault("page_count", len(PdfReader(str(local_path)).pages))
         except Exception:
             pass
 
@@ -422,10 +429,8 @@ async def upload_document(
         })
 
     doc_id = str(uuid.uuid4())
-    doc_folder = Path(DOCUMENTS_DIR) / doc_id
-    doc_folder.mkdir(parents=True, exist_ok=True)
-    original_path = doc_folder / f"original{ext}"
-    original_path.write_bytes(content)
+    # Store the original through the storage backend (local documents/ or S3/MinIO).
+    original_path = storage.get_storage().write_bytes(f"{doc_id}/original{ext}", content)
     file_type = ext[1:] # remove the dot
 
     # Extraction, chunking, duplicate check and embedding happen in the
@@ -497,8 +502,8 @@ def retry_job(request: Request, job_id: str):
     store = request.app.state.store
     if job["status"] not in ("failed", "cancelled"):
         raise HTTPException(400, "Only failed or cancelled jobs can be retried")
-    if not Path(job["original_path"]).exists():
-        raise HTTPException(400, "The uploaded file is no longer on disk; upload it again")
+    if not storage.get_storage().exists(job["original_path"]):
+        raise HTTPException(400, "The uploaded file is no longer in storage; upload it again")
     updated = store.retry_ingest_job(job_id)
     request.app.state.ingest.notify()
     audit.log(store, actor, "doc.retry", target=job["document_id"],
@@ -515,7 +520,7 @@ def cancel_job(request: Request, job_id: str):
     updated = store.cancel_ingest_job(job_id)
     if updated and updated["status"] == "cancelled":
         # Queued job cancelled before the worker picked it up: remove the file.
-        shutil.rmtree(Path(job["original_path"]).parent, ignore_errors=True)
+        storage.get_storage().delete_prefix(job["document_id"])
     audit.log(store, actor, "doc.cancel", target=job["document_id"],
               detail={"job_id": job_id, "filename": job["filename"]}, workspace_id=job["workspace_id"])
     return updated
@@ -527,13 +532,14 @@ def list_documents(request: Request, workspace_id: str | None = None):
     ws_id, role = auth.resolve_workspace(request.app.state.store, actor, workspace_id)
     visible = auth.visible_documents(actor, ws_id, role, documents_metadata)
     agents = getattr(request.app.state, "agents", None)
+    docstore = storage.get_storage()
     docs = []
     for doc_id, meta in visible.items():
         if not meta.get("title"):
             enrich_document_meta(meta)   # fills title/preview/page_count for older uploads
-            meta_file = Path(DOCUMENTS_DIR) / doc_id / "meta.json"
-            if meta.get("title") and meta_file.exists():
-                meta_file.write_text(json.dumps(meta, indent=2))  # persist once, not every call
+            meta_key = f"{doc_id}/meta.json"
+            if meta.get("title") and docstore.exists(meta_key):
+                docstore.write_text(meta_key, json.dumps(meta, indent=2))  # persist once, not every call
         entry = dict(meta)
         if agents:
             entry["agent"] = agent_of_document(meta, agents)
@@ -555,11 +561,15 @@ def get_document_text(document_id: str, request: Request):
     if not original_path_value:
         raise HTTPException(404, "Document file not found")
 
-    original_path = Path(original_path_value)
-    if not original_path.exists():
+    docstore = storage.get_storage()
+    try:
+        if not docstore.exists(original_path_value):
+            raise HTTPException(404, "Document file not found")
+        original_path = docstore.materialize(original_path_value)
+    except FileNotFoundError:
         raise HTTPException(404, "Document file not found")
 
-    file_type = doc_info.get("file_type") or original_path.suffix[1:]
+    file_type = doc_info.get("file_type") or Path(original_path_value).suffix[1:]
     try:
         text = extract_text(str(original_path), file_type)
     except HTTPException:
@@ -579,11 +589,10 @@ def remove_document(app, document_id: str) -> bool:
     doc_info = documents_metadata.get(document_id)
     if not doc_info:
         return False
-    original_path = doc_info.get("original_path")
-    if original_path:
-        folder = Path(original_path).parent
-        if folder.exists():
-            shutil.rmtree(folder, ignore_errors=True)
+    try:
+        storage.get_storage().delete_prefix(document_id)    # local folder or S3 objects
+    except Exception as exc:
+        print(f"⚠️ Could not delete stored files for {document_id}: {type(exc).__name__}: {exc}")
     try:
         app.state.collection.delete(where={"doc_id": document_id})
     except Exception as exc:

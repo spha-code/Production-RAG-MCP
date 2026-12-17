@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from backend import audit, auth, privacy, usage
+from backend import audit, auth, privacy, storage, usage
 from backend.agents import agent_of_document
 from backend.routes.upload import DOCUMENTS_DIR, documents_metadata
 
@@ -447,9 +447,10 @@ def assign_agent(request: Request, document_id: str, body: AgentAssignment):
         meta["agent"] = body.agent
     else:
         meta.pop("agent", None)
-    meta_file = Path(DOCUMENTS_DIR) / document_id / "meta.json"
-    if meta_file.exists():
-        meta_file.write_text(json.dumps(meta, indent=2))
+    meta_key = f"{document_id}/meta.json"
+    docstore = storage.get_storage()
+    if docstore.exists(meta_key):
+        docstore.write_text(meta_key, json.dumps(meta, indent=2))
     audit.log(request.app.state.store, auth.actor_from_request(request), "doc.agent",
               target=document_id, detail={"agent": body.agent},
               workspace_id=meta.get("workspace_id") or "default")
