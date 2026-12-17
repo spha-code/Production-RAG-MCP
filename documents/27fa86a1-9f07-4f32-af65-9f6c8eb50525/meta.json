@@ -13,5 +13,6 @@
   "preview": "This is a test document about Paracetamol dosage. It should be chunked correctly.",
   "workspace_id": "default",
   "visibility": "workspace",
-  "uploaded_by": null
+  "uploaded_by": null,
+  "content_hash": "9636159ba65508e49d564b922d01bfb137d5cc50dd58daf921a8ea2a02c673b4"
 }
