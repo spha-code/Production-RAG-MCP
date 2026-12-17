@@ -383,8 +383,10 @@ async def lifespan(app: FastAPI):
     app.state.reranker = reranker.load()
     print("✅ Cross-encoder reranker loaded")
 
-    # Sessions, messages, traces and feedback (SQLite)
+    # Sessions, messages, traces and feedback: PostgreSQL when DATABASE_URL is
+    # set, otherwise the local SQLite file (RAG_DB_PATH).
     app.state.store = Store(os.getenv("RAG_DB_PATH", "data/rag.db"))
+    print(f"Metadata store: {'PostgreSQL' if app.state.store.backend == 'postgres' else 'SQLite'}")
     ghosts = app.state.store.prune_empty_sessions()
     if ghosts:
         print(f"🧹 Removed {ghosts} session(s) that never got a message")
@@ -404,7 +406,7 @@ async def lifespan(app: FastAPI):
         if specialists else []
     app.state.agent_embeddings = {a.id: np.asarray(v) for a, v in zip(specialists, vectors)}
     print(f"🤖 Agents: {', '.join(app.state.agents)}")
-    app.state.rate_limiter = security.RateLimiter(app.state.store)
+    app.state.rate_limiter = security.make_rate_limiter(app.state.store)
     if not os.getenv("ADMIN_API_KEY"):
         print("ℹ️ ADMIN_API_KEY is not set: /admin works for signed-in platform admins; "
               "document deletion stays open until accounts or a key are configured")
