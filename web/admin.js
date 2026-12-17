@@ -60,7 +60,8 @@ async function loadStats() {
     const s = await (await api('/admin/stats')).json();
     const cards = [['sessions', s.sessions], ['users', s.users], ['answers traced', s.traces],
                    ['errors', s.errors], ['avg latency', ms(s.avg_ms)], ['👍', s.thumbs_up], ['👎', s.thumbs_down],
-                   ['documents', s.documents], ['workspaces', s.workspaces], ['agents', s.agents.length]];
+                   ['documents', s.documents], ['workspaces', s.workspaces], ['agents', s.agents.length],
+                   ['ingest queue', (s.ingest_queue?.queued || 0) + (s.ingest_queue?.processing || 0)]];
     $('stats').replaceChildren(...cards.map(([label, v]) => el('div', { class: 'stat' }, el('b', {}, v ?? 0), el('span', {}, label))));
 }
 

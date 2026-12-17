@@ -20,6 +20,8 @@ import traceback
 import uuid
 from pathlib import Path
 
+from backend import metrics
+
 
 class DuplicateDocument(Exception):
     """Extracted text matches a document already in the workspace."""
@@ -180,12 +182,14 @@ class IngestionWorker:
                 finished_at=time.time(),
                 result={"total_chunks": result["total_chunks"], "title": result["title"],
                         "duration_ms": round((time.time() - started) * 1000)})
+            metrics.INGEST_JOBS.labels("ready").inc()
 
         except up.IngestCancelled:
             self._cleanup_document(doc_id)
             shutil.rmtree(folder, ignore_errors=True)
             store.update_ingest_job(job_id, status="cancelled", stage="cancelled",
                                     finished_at=time.time(), error=None, result={"cancelled": True})
+            metrics.INGEST_JOBS.labels("cancelled").inc()
 
         except DuplicateDocument as dup:
             details = dup.args[0] if dup.args else {}
@@ -194,6 +198,7 @@ class IngestionWorker:
                 job_id, status="failed", stage="failed", finished_at=time.time(),
                 error=f"Already uploaded as '{details.get('filename')}'",
                 result={"duplicate_of": details.get("document_id"), "filename": details.get("filename")})
+            metrics.INGEST_JOBS.labels("failed").inc()
 
         except Exception as exc:
             # Keep the original file for retry; remove anything partially indexed.
@@ -206,6 +211,7 @@ class IngestionWorker:
             store.update_ingest_job(job_id, status="failed", stage="failed",
                                     finished_at=time.time(), error=message,
                                     result={"attempts": int(job.get("attempts") or 0)})
+            metrics.INGEST_JOBS.labels("failed").inc()
             traceback.print_exc()
 
 

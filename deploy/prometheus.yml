@@ -1,0 +1,10 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: production-rag
+    metrics_path: /metrics
+    static_configs:
+      # Internal Docker network: the backend port is not published.
+      # Start with: METRICS_PUBLIC=true docker compose --profile observability up -d
+      - targets: ["backend:8000"]

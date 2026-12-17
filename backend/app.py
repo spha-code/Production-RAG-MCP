@@ -19,8 +19,8 @@ from backend.gemini_llm import (ask_llm, build_prompt, is_fallback_answer, is_ll
                                 rewrite_query, select_chunks, stream_llm)
 import queue
 import threading
-from fastapi.responses import StreamingResponse
-from backend import audit, auth, privacy, reranker, semantic_cache, usage, web_search
+from fastapi.responses import Response, StreamingResponse
+from backend import audit, auth, metrics, privacy, reranker, semantic_cache, usage, web_search
 from backend.agents import GENERAL, documents_of, load_agents, route
 from backend.connectors import ConnectorManager
 from backend.ingestion import IngestionWorker
@@ -52,6 +52,39 @@ def _flag(name: str) -> bool:
 def prune_old_data(store, reason: str = "startup") -> dict:
     """Retention cleanup: old traces (+ feedback), audit log and usage events."""
     return privacy.run_retention(store, reason)
+
+
+_sentry_enabled = False
+
+
+def init_sentry() -> bool:
+    """Enable Sentry error reporting when SENTRY_DSN is set (optional)."""
+    global _sentry_enabled
+    dsn = os.getenv("SENTRY_DSN", "").strip()
+    if not dsn:
+        return False
+    try:
+        import sentry_sdk
+        sentry_sdk.init(dsn=dsn, environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
+                        traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.0") or 0.0),
+                        release=os.getenv("APP_VERSION", app.version))
+        _sentry_enabled = True
+        print("🛰️ Sentry error reporting enabled")
+        return True
+    except Exception as exc:
+        print(f"⚠️ Sentry not initialised: {type(exc).__name__}: {exc}")
+        return False
+
+
+def capture_exception(exc: BaseException) -> None:
+    """Forward an exception to Sentry when it is configured (never raises)."""
+    if not _sentry_enabled:
+        return
+    try:
+        import sentry_sdk
+        sentry_sdk.capture_exception(exc)
+    except Exception:
+        pass
 
 
 _CHROMA_TRANSIENT = ("Error creating hnsw segment reader", "Nothing found on disk")
@@ -542,6 +575,8 @@ async def lifespan(app: FastAPI):
     # Connector scheduler: sync due URL connectors (manual syncs are queued here).
     app.state.connectors = ConnectorManager(app)
     app.state.connectors.start()
+    if not _sentry_enabled:
+        init_sentry()
 
     print("🚀 Application startup complete")
     try:
@@ -584,6 +619,10 @@ async def log_requests(request: Request, call_next):
     if request.url.path.startswith(security.NO_STORE_PREFIXES):
         response.headers["Cache-Control"] = "no-store"
     process_time = time.perf_counter() - start_time
+    if request.url.path != "/metrics":
+        path_label = metrics.route_label(request.url.path)
+        metrics.HTTP_REQUESTS.labels(request.method, path_label, str(response.status_code)).inc()
+        metrics.HTTP_LATENCY.labels(request.method, path_label).observe(process_time)
     print(f"DEBUG: {request.method} {request.url.path} | Status: {response.status_code} | Time: {process_time:.4f}s")
     response.headers["X-Process-Time"] = str(process_time)
     return response
@@ -702,6 +741,7 @@ def run_chat(req: ChatRequest, actor: dict, workspace_id: str, role: str,
                              "cached": resp.cached, "sources": [s.model_dump(exclude={"chunk"}) for s in resp.sources]})
     except Exception as e:
         print(f"❌ CHAT ERROR: {e}")
+        capture_exception(e)
         trace.finish(error=e)
         resp = ChatResponse(answer="💬 I encountered an error. The trace on the admin page has the details.",
                             mode="error")
@@ -718,8 +758,16 @@ def run_chat(req: ChatRequest, actor: dict, workspace_id: str, role: str,
     model = (last_call.get("model") or "") if (tokens_in or tokens_out) else ("cached" if resp.cached else "")
     provider = (last_call.get("provider") or llm_provider()) if (tokens_in or tokens_out) else ""
     cost = usage.estimate_cost(model, tokens_in, tokens_out)
+    elapsed = time.time() - started
     store.add_usage(actor.get("id"), workspace_id, "chat", model, provider,
-                    tokens_in, tokens_out, cost, (time.time() - started) * 1000)
+                    tokens_in, tokens_out, cost, elapsed * 1000)
+    metrics.CHAT_REQUESTS.labels(resp.mode or "unknown", resp.agent or "general",
+                                 "true" if resp.cached else "false").inc()
+    metrics.CHAT_LATENCY.observe(elapsed)
+    if tokens_in or tokens_out:
+        metrics.LLM_TOKENS.labels(model or "unknown", "input").inc(tokens_in)
+        metrics.LLM_TOKENS.labels(model or "unknown", "output").inc(tokens_out)
+        metrics.LLM_COST.labels(model or "unknown").inc(cost)
     audit.log(store, actor, "chat.ask", target=trace.id,
               detail={"mode": resp.mode, "cached": resp.cached, "agent": resp.agent,
                       "query": privacy.redact(req.query.strip()[:200])},
@@ -809,6 +857,7 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace,
             s.output = {"count": len(web_results),
                         "results": [{"title": r["title"], "url": r["url"], "snippet": r["snippet"][:200]}
                                     for r in web_results]}
+        metrics.WEB_SEARCH.labels("results" if web_results else "empty").inc()
         if web_results:
             mode = "web"
 
@@ -826,6 +875,7 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace,
             replay = (cached is not None and cached["mode"] == mode
                       and not is_fallback_answer(cached["answer"]))
             s.output = {"hit": cached is not None, "replayed": replay, "mode": mode}
+            metrics.CACHE_EVENTS.labels("replay" if replay else ("hit_skipped" if cached is not None else "miss")).inc()
         if replay:
             return ChatResponse(answer=cached["answer"], mode=cached["mode"], cached=True, agent=agent_id,
                                 sources=[Source(**src) for src in cached["sources"]],
@@ -887,6 +937,7 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace,
             semantic_cache.save(app.state.cache, emb, query, answer,
                                 {src.doc_id for src in sources if src.doc_id}, mode,
                                 [src.model_dump() for src in sources], workspace_id=workspace_id)
+            metrics.CACHE_EVENTS.labels("saved").inc()
 
     return ChatResponse(answer=answer, mode=mode, sources=sources, agent=agent_id, rewritten_query=rewritten)
 
@@ -959,15 +1010,29 @@ def feedback(req: FeedbackRequest, request: Request):
 
 @app.get("/health")
 async def health_check():
+    store = getattr(app.state, "store", None)
     return {
         "status": "healthy",
+        "version": app.version,
         "rerank": rerank_enabled(),
         "hybrid": rerank_enabled() and hybrid_enabled(),
         "web_search": web_search_enabled(),
         "llm_provider": llm_provider(),
         "chroma_count": app.state.collection.count() if hasattr(app.state, 'collection') else 0,
+        "ingest_queue": store.ingest_queue_counts() if store else {"queued": 0, "processing": 0},
         "uptime": time.time() - app.state.start_time if hasattr(app.state, 'start_time') else 0
     }
+
+
+@app.get("/metrics")
+def prometheus_metrics(request: Request):
+    """Prometheus text exposition. Admin-protected unless METRICS_PUBLIC=true."""
+    public = os.getenv("METRICS_PUBLIC", "false").strip().lower() in ("1", "true", "yes", "on")
+    if not public:
+        actor = auth.require_actor(request)
+        if not actor.get("is_platform_admin"):
+            raise HTTPException(403, "Platform admin role required")
+    return Response(metrics.render(), media_type=metrics.CONTENT_TYPE_LATEST)
 
 @app.get("/chat/documents/info")
 async def get_document_info(request: Request, workspace_id: str | None = None):

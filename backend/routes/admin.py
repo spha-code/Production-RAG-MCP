@@ -48,7 +48,8 @@ def stats(request: Request):
     store = request.app.state.store
     return {**store.stats(), "documents": len(documents_metadata),
             "agents": list(request.app.state.agents), "users": store.count_users(),
-            "workspaces": len(store.list_workspaces())}
+            "workspaces": len(store.list_workspaces()),
+            "ingest_queue": store.ingest_queue_counts()}
 
 
 # ============================================================
