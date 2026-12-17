@@ -22,6 +22,7 @@ import threading
 from fastapi.responses import StreamingResponse
 from backend import audit, auth, privacy, reranker, semantic_cache, usage, web_search
 from backend.agents import GENERAL, documents_of, load_agents, route
+from backend.connectors import ConnectorManager
 from backend.ingestion import IngestionWorker
 from backend.store import Store
 from backend.tracing import NoTrace, Trace
@@ -51,6 +52,23 @@ def _flag(name: str) -> bool:
 def prune_old_data(store, reason: str = "startup") -> dict:
     """Retention cleanup: old traces (+ feedback), audit log and usage events."""
     return privacy.run_retention(store, reason)
+
+
+_CHROMA_TRANSIENT = ("Error creating hnsw segment reader", "Nothing found on disk")
+
+
+def chroma_retry(fn, attempts: int = 4, delay: float = 0.2):
+    """Retry a Chroma read that hits the known transient "hnsw segment reader:
+    Nothing found on disk" race right after a background write; other errors
+    propagate immediately."""
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            text = str(exc)
+            if attempt == attempts - 1 or not any(marker in text for marker in _CHROMA_TRANSIENT):
+                raise
+            time.sleep(delay * (attempt + 1))
 
 
 def rerank_enabled() -> bool:
@@ -263,10 +281,10 @@ def retrieve(query: str, k: int, emb: list[list[float]] | None = None,
 
         where = {"doc_id": {"$ne": "seed"}} if doc_ids is None else {"doc_id": {"$in": sorted(doc_ids)}}
         with trace.span("vector_search", input={"n": RETRIEVAL_CANDIDATES, "metric": "cosine"}) as s:
-            res = app.state.collection.query(
+            res = chroma_retry(lambda: app.state.collection.query(
                 query_embeddings=emb, n_results=RETRIEVAL_CANDIDATES, where=where,
                 include=["documents", "metadatas", "distances"],
-            )
+            ))
             vector_hits = [
                 {"id": i, "chunk": c, "meta": m or {}, "distance": d}
                 for i, c, m, d in zip(res["ids"][0], res["documents"][0], res["metadatas"][0], res["distances"][0])
@@ -521,11 +539,15 @@ async def lifespan(app: FastAPI):
     # Background ingestion: pick up queued jobs (and jobs interrupted by a restart).
     app.state.ingest = IngestionWorker(app)
     app.state.ingest.start()
+    # Connector scheduler: sync due URL connectors (manual syncs are queued here).
+    app.state.connectors = ConnectorManager(app)
+    app.state.connectors.start()
 
     print("🚀 Application startup complete")
     try:
         yield
     finally:
+        app.state.connectors.stop()
         app.state.ingest.stop()
         app.state.store.close()
         # Stop Chroma's per-path system so SQLite/HNSW handles are released and

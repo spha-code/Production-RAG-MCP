@@ -116,10 +116,40 @@ CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts);
 CREATE INDEX IF NOT EXISTS idx_usage_user_ts ON usage_events(user_id, ts);
 CREATE INDEX IF NOT EXISTS idx_usage_workspace_ts ON usage_events(workspace_id, ts);
+CREATE TABLE IF NOT EXISTS connectors (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT 'url',
+    url TEXT NOT NULL,
+    max_pages INTEGER NOT NULL DEFAULT 10,
+    same_domain INTEGER NOT NULL DEFAULT 1,
+    schedule_minutes INTEGER NOT NULL DEFAULT 0,
+    visibility TEXT NOT NULL DEFAULT 'workspace',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'idle',
+    last_error TEXT,
+    last_sync_at REAL,
+    next_sync_at REAL,
+    last_summary TEXT,
+    created_at REAL, updated_at REAL
+);
+CREATE TABLE IF NOT EXISTS connector_pages (
+    connector_id TEXT NOT NULL REFERENCES connectors(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    document_id TEXT,
+    content_hash TEXT,
+    title TEXT,
+    first_seen REAL,
+    last_seen REAL,
+    PRIMARY KEY (connector_id, url)
+);
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
 CREATE INDEX IF NOT EXISTS idx_rate_events_key ON rate_events(key, bucket, ts);
 CREATE INDEX IF NOT EXISTS idx_ingest_jobs_status ON ingest_jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_ingest_jobs_document ON ingest_jobs(document_id);
+CREATE INDEX IF NOT EXISTS idx_connectors_due ON connectors(enabled, next_sync_at);
 """
 
 
@@ -690,6 +720,93 @@ class Store:
     def delete_ingest_jobs_for_document(self, document_id: str) -> int:
         rows = self._run("DELETE FROM ingest_jobs WHERE document_id = ? RETURNING id", (document_id,))
         return len(rows)
+
+    # ---------- connectors (Phase 1 · PR 2) ----------
+    @staticmethod
+    def _connector_dict(row) -> dict:
+        d = dict(row)
+        d["last_summary"] = _load(d.get("last_summary"))
+        return d
+
+    def create_connector(self, connector_id: str, workspace_id: str, user_id, name: str, url: str,
+                         max_pages: int = 10, same_domain: bool = True, schedule_minutes: int = 0,
+                         visibility: str = "workspace") -> dict:
+        now = time.time()
+        self._run("INSERT INTO connectors (id, workspace_id, user_id, name, type, url, max_pages, "
+                  "same_domain, schedule_minutes, visibility, enabled, status, created_at, updated_at) "
+                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (connector_id, workspace_id, user_id, name, "url", url, int(max_pages),
+                   int(bool(same_domain)), int(schedule_minutes), visibility, 1, "idle", now, now))
+        return self.get_connector(connector_id)
+
+    def get_connector(self, connector_id: str) -> dict | None:
+        rows = self._run("SELECT * FROM connectors WHERE id = ?", (connector_id,))
+        return self._connector_dict(rows[0]) if rows else None
+
+    def list_connectors(self, workspace_id: str | None = None) -> list[dict]:
+        if workspace_id:
+            rows = self._run("SELECT * FROM connectors WHERE workspace_id = ? ORDER BY created_at DESC",
+                             (workspace_id,))
+        else:
+            rows = self._run("SELECT * FROM connectors ORDER BY created_at DESC")
+        return [self._connector_dict(r) for r in rows]
+
+    def update_connector(self, connector_id: str, **fields) -> dict | None:
+        allowed = {"name", "url", "max_pages", "same_domain", "schedule_minutes", "visibility",
+                   "enabled", "status", "last_error", "last_sync_at", "next_sync_at", "last_summary"}
+        sets, params = [], []
+        for key, value in fields.items():
+            if key not in allowed:
+                raise ValueError(f"cannot update connector field {key!r}")
+            sets.append(f"{key} = ?")
+            if key == "last_summary" and isinstance(value, (dict, list)):
+                value = _dump(value)
+            elif key in ("same_domain", "enabled"):
+                value = int(bool(value))
+            params.append(value)
+        if sets:
+            sets.append("updated_at = ?")
+            params.append(time.time())
+            params.append(connector_id)
+            self._run(f"UPDATE connectors SET {', '.join(sets)} WHERE id = ?", params)
+        return self.get_connector(connector_id)
+
+    def delete_connector(self, connector_id: str) -> bool:
+        self._run("DELETE FROM connector_pages WHERE connector_id = ?", (connector_id,))
+        rows = self._run("DELETE FROM connectors WHERE id = ? RETURNING id", (connector_id,))
+        return bool(rows)
+
+    def due_connectors(self, now: float | None = None) -> list[dict]:
+        now = time.time() if now is None else now
+        rows = self._run(
+            "SELECT * FROM connectors WHERE enabled = 1 AND status IN ('idle', 'error', 'queued') "
+            "AND (status = 'queued' OR (schedule_minutes > 0 AND (next_sync_at IS NULL OR next_sync_at <= ?))) "
+            "ORDER BY created_at", (now,))
+        return [self._connector_dict(r) for r in rows]
+
+    def list_connector_pages(self, connector_id: str) -> list[dict]:
+        return [dict(r) for r in self._run(
+            "SELECT * FROM connector_pages WHERE connector_id = ? ORDER BY url", (connector_id,))]
+
+    def get_connector_page(self, connector_id: str, url: str) -> dict | None:
+        rows = self._run("SELECT * FROM connector_pages WHERE connector_id = ? AND url = ?",
+                         (connector_id, url))
+        return dict(rows[0]) if rows else None
+
+    def upsert_connector_page(self, connector_id: str, url: str, document_id: str | None,
+                              content_hash: str | None, title: str, now: float) -> None:
+        self._run("INSERT INTO connector_pages (connector_id, url, document_id, content_hash, title, "
+                  "first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                  "ON CONFLICT(connector_id, url) DO UPDATE SET document_id = excluded.document_id, "
+                  "content_hash = excluded.content_hash, title = excluded.title, last_seen = excluded.last_seen",
+                  (connector_id, url, document_id, content_hash, title, now, now))
+
+    def touch_connector_page(self, connector_id: str, url: str, now: float) -> None:
+        self._run("UPDATE connector_pages SET last_seen = ? WHERE connector_id = ? AND url = ?",
+                  (now, connector_id, url))
+
+    def delete_connector_page(self, connector_id: str, url: str) -> None:
+        self._run("DELETE FROM connector_pages WHERE connector_id = ? AND url = ?", (connector_id, url))
 
     # ---------- dashboard ----------
     def stats(self) -> dict:

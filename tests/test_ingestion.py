@@ -154,6 +154,28 @@ def test_scanned_pdf_pages_use_the_ocr_hook(monkeypatch):
     assert upload_mod.ocr_pdf_page("no-such-file.pdf", 0) == ""   # never raises
 
 
+def test_chroma_retry_recovers_from_transient_hnsw_error():
+    import pytest
+    from backend.app import chroma_retry
+
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RuntimeError("Error executing plan: Internal error: Error creating hnsw segment reader: "
+                               "Nothing found on disk")
+        return "ok"
+
+    assert chroma_retry(flaky) == "ok" and calls["n"] == 3
+
+    def broken():
+        raise RuntimeError("some other chroma error")
+
+    with pytest.raises(RuntimeError, match="some other chroma error"):
+        chroma_retry(broken)
+
+
 def test_interrupted_jobs_are_requeued_on_startup(tmp_path):
     from backend.store import Store
 

@@ -102,6 +102,9 @@ async function loadList() {
     } else if (tab === 'audit') {
         list.appendChild(el('li', {}, 'Audit events are listed on the right.'));
         await showAudit();
+    } else if (tab === 'connectors') {
+        list.appendChild(el('li', {}, 'Connectors are managed on the right.'));
+        await showConnectors();
     } else {
         list.appendChild(el('li', {}, 'Documents are listed on the right.'));
         await showDocuments();
@@ -447,6 +450,80 @@ function renderEvalResults(s) {
                 el('pre', {}, json(sample.reasons || {})))));
     });
     return out;
+}
+
+// ---------- connectors: URL crawl sources with scheduled sync (Phase 1) ----------
+async function showConnectors() {
+    const [connectors, workspaces] = await Promise.all([
+        api('/admin/connectors').then(r => r.json()),
+        api('/admin/workspaces').then(r => r.json()),
+    ]);
+    const fmtSchedule = (c) => c.schedule_minutes > 0 ? `every ${c.schedule_minutes} min` : 'manual';
+
+    // add connector form
+    const cName = el('input', { type: 'text', class: 'eval-input', placeholder: 'Name (optional)' });
+    const cUrl = el('input', { type: 'url', class: 'eval-input', placeholder: 'https://docs.example.com/guide' });
+    const cWs = el('select', { class: 'eval-input' }, ...workspaces.map(w => el('option', { value: w.id }, w.name)));
+    const cMax = el('input', { type: 'number', min: '1', max: '100', class: 'eval-input', value: '10', title: 'Max pages per sync' });
+    const cSched = el('input', { type: 'number', min: '0', max: '10080', class: 'eval-input', value: '0', title: 'Schedule in minutes (0 = manual only)' });
+    const cVis = el('select', { class: 'eval-input' },
+        el('option', { value: 'workspace' }, 'Visible to workspace'), el('option', { value: 'private' }, 'Private to me'));
+    const addBtn = el('button', { onclick: async () => {
+        try {
+            await postJson('/admin/connectors', 'POST', {
+                name: cName.value.trim(), url: cUrl.value.trim(), workspace_id: cWs.value,
+                max_pages: Number(cMax.value || 10), schedule_minutes: Number(cSched.value || 0),
+                visibility: cVis.value,
+            });
+            showError(null);
+            await showConnectors();
+        } catch (err) { showError(err); }
+    } }, 'Add connector');
+
+    const rows = connectors.map(c => {
+        const act = async (fn) => {
+            try { await fn(); showError(null); await showConnectors(); } catch (err) { showError(err); }
+        };
+        const busy = c.status === 'queued' || c.status === 'running';
+        const actions = el('div', { class: 'row-actions' },
+            el('button', { onclick: () => act(() => api(`/admin/connectors/${encodeURIComponent(c.id)}/sync`, { method: 'POST' })) },
+                busy ? 'Syncing…' : 'Sync now'),
+            el('button', { onclick: () => act(() => postJson(`/admin/connectors/${encodeURIComponent(c.id)}`, 'PUT',
+                { enabled: !c.enabled })) }, c.enabled ? 'Pause' : 'Enable'),
+            el('button', { onclick: async () => {
+                if (!confirm(`Delete connector "${c.name}" and the documents it synced?`)) return;
+                await act(() => api(`/admin/connectors/${encodeURIComponent(c.id)}`, { method: 'DELETE' }));
+            } }, 'Delete'));
+        const s = c.last_summary || {};
+        const summary = c.last_sync_at
+            ? `${s.added || 0} added · ${s.updated || 0} updated · ${s.removed || 0} removed · ${s.errors ? s.errors.length : 0} error(s)`
+            : 'never synced';
+        const pillClass = c.status === 'error' ? 'error' : c.status === 'running' || c.status === 'queued' ? '' : 'ok';
+        return el('tr', {},
+            el('td', {}, c.name, c.enabled ? null : el('span', { class: 'pill' }, 'paused')),
+            el('td', { class: 'audit-detail' }, c.url.slice(0, 70)),
+            el('td', {}, c.workspace_name || c.workspace_id),
+            el('td', {}, fmtSchedule(c)),
+            el('td', { class: 'num' }, `${c.page_count} / ${c.max_pages}`),
+            el('td', {}, el('span', { class: `pill ${pillClass}` }, c.status), c.last_error ? el('div', { class: 'audit-detail' }, c.last_error.slice(0, 90)) : null),
+            el('td', {}, when(c.last_sync_at)),
+            el('td', {}, c.next_sync_at ? when(c.next_sync_at) : '-'),
+            el('td', { class: 'audit-detail' }, summary),
+            el('td', {}, actions));
+    });
+
+    fill($('detail'),
+        el('h2', {}, 'Connectors'),
+        el('p', { class: 'hint' }, 'URL connectors crawl a site (same domain, up to max pages) and index each page as a document in the chosen workspace through the normal background ingestion pipeline. Unchanged pages are skipped, changed pages are re-indexed, removed pages are deleted. Scheduled connectors sync automatically in the background. Only public http(s) addresses are fetched.'),
+        el('h3', {}, `Add URL connector`),
+        el('div', { class: 'user-form' }, cName, cUrl, el('label', {}, 'Workspace ', cWs),
+            el('label', {}, 'Max pages ', cMax), el('label', {}, 'Every N min ', cSched), cVis, addBtn),
+        el('h3', {}, `Connectors (${connectors.length})`),
+        connectors.length ? el('table', { class: 'docs' },
+            el('tr', {}, el('th', {}, 'Name'), el('th', {}, 'Start URL'), el('th', {}, 'Workspace'),
+                el('th', {}, 'Schedule'), el('th', { class: 'num' }, 'Pages'), el('th', {}, 'Status'),
+                el('th', {}, 'Last sync'), el('th', {}, 'Next sync'), el('th', {}, 'Last result'), el('th', {}, 'Actions')),
+            ...rows) : el('p', { class: 'hint' }, 'No connectors yet.'));
 }
 
 // ---------- users & workspaces (Phase 0) ----------
@@ -853,7 +930,7 @@ window.addEventListener('hashchange', route);
 setInterval(() => {
     if (document.visibilityState !== 'visible') return;
     if (!session && !key()) return;
-    if (tab === 'sessions' || tab === 'traces') refresh();
+    if (tab === 'sessions' || tab === 'traces' || tab === 'connectors') refresh();
 }, 10000);
 
 async function boot() {

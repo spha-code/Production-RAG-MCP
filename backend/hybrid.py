@@ -11,6 +11,7 @@ RRF needs only ranks, not scores, so the two scales never have to be
 compared. The cross-encoder then reranks the merged candidates.
 """
 import re
+import time
 
 from rank_bm25 import BM25Okapi
 
@@ -41,11 +42,23 @@ class KeywordIndex:
         """Call after chunks were added or deleted."""
         self._generation += 1
 
+    def _fetch(self, collection):
+        """Read all chunks, retrying the transient Chroma "hnsw segment reader:
+        Nothing found on disk" race right after a background write."""
+        for attempt in range(4):
+            try:
+                return collection.get(where={"doc_id": {"$ne": "seed"}},
+                                      include=["documents", "metadatas"])
+            except Exception as exc:
+                if attempt == 3 or "hnsw segment reader" not in str(exc):
+                    raise
+                time.sleep(0.2 * (attempt + 1))
+
     def _ensure(self, collection) -> None:
         key = (self._generation, collection.count())
         if key == self._key:
             return
-        data = collection.get(where={"doc_id": {"$ne": "seed"}}, include=["documents", "metadatas"])
+        data = self._fetch(collection)
         self._ids, self._docs = data["ids"], data["documents"]
         self._metas = [m or {} for m in data["metadatas"]]
         self._bm25 = BM25Okapi([tokenize(d) for d in self._docs]) if self._docs else None

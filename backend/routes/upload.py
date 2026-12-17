@@ -573,23 +573,43 @@ def get_document_text(document_id: str, request: Request):
         "text": text,
     }
 
+def remove_document(app, document_id: str) -> bool:
+    """Delete a document's folder, chunks, cached answers and metadata entry.
+    Shared by the DELETE route and connector sync (stale pages)."""
+    doc_info = documents_metadata.get(document_id)
+    if not doc_info:
+        return False
+    original_path = doc_info.get("original_path")
+    if original_path:
+        folder = Path(original_path).parent
+        if folder.exists():
+            shutil.rmtree(folder, ignore_errors=True)
+    try:
+        app.state.collection.delete(where={"doc_id": document_id})
+    except Exception as exc:
+        print(f"⚠️ Could not delete chunks for {document_id}: {exc}")
+    try:
+        keyword_index.invalidate()
+    except Exception:
+        pass
+    try:
+        semantic_cache.forget_documents(app.state.cache, {document_id})
+    except Exception:
+        pass
+    documents_metadata.pop(document_id, None)
+    try:
+        app.state.store.delete_ingest_jobs_for_document(document_id)
+    except Exception:
+        pass
+    return True
+
+
 @router.delete("/documents/{document_id}")
 def delete_document(document_id: str, request: Request):
     actor = auth.require_actor(request)
     doc_info, ws_id, _ = auth.document_access(request.app.state.store, actor, document_id,
                                               documents_metadata, admin=True)
-    folder = Path(doc_info["original_path"]).parent
-
-    if folder.exists():
-        shutil.rmtree(folder)
-
-    # Remove its chunks from the search index too, and forget answers that used it
-    request.app.state.collection.delete(where={"doc_id": document_id})
-    keyword_index.invalidate()
-    semantic_cache.forget_documents(request.app.state.cache, {document_id})
-
-    del documents_metadata[document_id]
-    request.app.state.store.delete_ingest_jobs_for_document(document_id)
+    remove_document(request.app, document_id)
     audit.log(request.app.state.store, actor, "doc.delete", target=document_id,
               detail={"filename": doc_info.get("filename")}, workspace_id=ws_id)
     return {"status": "success", "message": "Document deleted from disk and index"}

@@ -763,6 +763,16 @@ function renderDocumentList(docs, container) {
             agentBadge.textContent = `🤖 ${agentsMap[doc.agent] || doc.agent}`;
             tags.appendChild(agentBadge);
         }
+        if (doc.source_url && /^https?:\/\//i.test(doc.source_url)) {
+            const sourceBadge = document.createElement('a');
+            sourceBadge.className = 'doc-badge section';
+            sourceBadge.href = doc.source_url;
+            sourceBadge.target = '_blank';
+            sourceBadge.rel = 'noopener';
+            sourceBadge.textContent = '🌐 source';
+            sourceBadge.title = doc.source_url;
+            tags.appendChild(sourceBadge);
+        }
         body.appendChild(tags);
 
         const actions = document.createElement('div');
