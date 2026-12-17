@@ -40,9 +40,40 @@ CREATE TABLE IF NOT EXISTS feedback (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trace_id TEXT NOT NULL, rating INTEGER NOT NULL, comment TEXT, created_at REAL
 );
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL DEFAULT '',
+    password_hash TEXT NOT NULL,
+    is_platform_admin INTEGER NOT NULL DEFAULT 0,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at REAL,
+    last_login_at REAL
+);
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    owner_id TEXT,
+    created_at REAL
+);
+CREATE TABLE IF NOT EXISTS memberships (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT 'viewer',
+    created_at REAL,
+    PRIMARY KEY (workspace_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at REAL,
+    expires_at REAL
+);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id, id);
+CREATE INDEX IF NOT EXISTS idx_memberships_user ON memberships(user_id);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
 """
 
 
@@ -197,6 +228,125 @@ class Store:
         self._run("INSERT INTO feedback (trace_id, rating, comment, created_at) VALUES (?, ?, ?, ?)",
                   (trace_id, rating, comment[:1000], time.time()))
         return True
+
+    # ---------- users, workspaces, memberships, auth sessions (Phase 0) ----------
+    DEFAULT_WORKSPACE = "default"
+
+    def count_users(self) -> int:
+        return self._run("SELECT COUNT(*) AS n FROM users")[0]["n"]
+
+    def ensure_default_workspace(self) -> str:
+        self._run("INSERT OR IGNORE INTO workspaces (id, name, owner_id, created_at) VALUES (?, ?, NULL, ?)",
+                  (self.DEFAULT_WORKSPACE, "Default workspace", time.time()))
+        return self.DEFAULT_WORKSPACE
+
+    def create_user(self, email: str, name: str, password_hash: str,
+                    is_platform_admin: bool = False) -> dict | None:
+        user_id = uuid.uuid4().hex
+        try:
+            self._run("INSERT INTO users (id, email, name, password_hash, is_platform_admin, disabled, created_at) "
+                      "VALUES (?, ?, ?, ?, ?, 0, ?)",
+                      (user_id, email, name, password_hash, int(bool(is_platform_admin)), time.time()))
+        except sqlite3.IntegrityError:
+            return None
+        return self.get_user(user_id)
+
+    def get_user(self, user_id: str) -> dict | None:
+        rows = self._run("SELECT * FROM users WHERE id = ?", (user_id,))
+        return dict(rows[0]) if rows else None
+
+    def get_user_by_email(self, email: str) -> dict | None:
+        rows = self._run("SELECT * FROM users WHERE email = ?", (email,))
+        return dict(rows[0]) if rows else None
+
+    def list_users(self) -> list[dict]:
+        return [dict(r) for r in self._run(
+            "SELECT id, email, name, is_platform_admin, disabled, created_at, last_login_at "
+            "FROM users ORDER BY created_at")]
+
+    def update_user(self, user_id: str, **fields) -> dict | None:
+        allowed = {"name", "is_platform_admin", "disabled", "password_hash"}
+        sets, params = [], []
+        for key, value in fields.items():
+            if key not in allowed:
+                raise ValueError(f"cannot update user field {key!r}")
+            sets.append(f"{key} = ?")
+            params.append(int(value) if key in ("is_platform_admin", "disabled") else value)
+        if sets:
+            params.append(user_id)
+            self._run(f"UPDATE users SET {', '.join(sets)} WHERE id = ?", params)
+        return self.get_user(user_id)
+
+    def touch_login(self, user_id: str) -> None:
+        self._run("UPDATE users SET last_login_at = ? WHERE id = ?", (time.time(), user_id))
+
+    def count_platform_admins(self) -> int:
+        return self._run("SELECT COUNT(*) AS n FROM users WHERE is_platform_admin = 1 AND disabled = 0")[0]["n"]
+
+    def create_workspace(self, name: str, owner_id: str | None = None) -> dict:
+        workspace_id = uuid.uuid4().hex
+        self._run("INSERT INTO workspaces (id, name, owner_id, created_at) VALUES (?, ?, ?, ?)",
+                  (workspace_id, name, owner_id, time.time()))
+        if owner_id:
+            self.add_member(workspace_id, owner_id, "owner")
+        return self.get_workspace(workspace_id)
+
+    def get_workspace(self, workspace_id: str) -> dict | None:
+        rows = self._run("SELECT * FROM workspaces WHERE id = ?", (workspace_id,))
+        return dict(rows[0]) if rows else None
+
+    def list_workspaces(self) -> list[dict]:
+        return [dict(r) for r in self._run("SELECT * FROM workspaces ORDER BY created_at, name")]
+
+    def list_user_workspaces(self, user_id: str) -> list[dict]:
+        return [dict(r) for r in self._run(
+            "SELECT w.id, w.name, w.owner_id, w.created_at, m.role FROM memberships m "
+            "JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.created_at, w.name",
+            (user_id,))]
+
+    def get_membership(self, workspace_id: str, user_id: str) -> dict | None:
+        rows = self._run("SELECT * FROM memberships WHERE workspace_id = ? AND user_id = ?",
+                         (workspace_id, user_id))
+        return dict(rows[0]) if rows else None
+
+    def add_member(self, workspace_id: str, user_id: str, role: str = "viewer") -> None:
+        self._run("INSERT INTO memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?) "
+                  "ON CONFLICT(workspace_id, user_id) DO UPDATE SET role = excluded.role",
+                  (workspace_id, user_id, role, time.time()))
+
+    def remove_member(self, workspace_id: str, user_id: str) -> bool:
+        rows = self._run("DELETE FROM memberships WHERE workspace_id = ? AND user_id = ? RETURNING user_id",
+                         (workspace_id, user_id))
+        return bool(rows)
+
+    def list_members(self, workspace_id: str) -> list[dict]:
+        return [dict(r) for r in self._run(
+            "SELECT m.user_id, m.role, m.created_at, u.email, u.name, u.disabled, u.is_platform_admin "
+            "FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ? ORDER BY u.email",
+            (workspace_id,))]
+
+    def count_workspace_owners(self, workspace_id: str) -> int:
+        return self._run("SELECT COUNT(*) AS n FROM memberships WHERE workspace_id = ? AND role = 'owner'",
+                         (workspace_id,))[0]["n"]
+
+    def create_auth_session(self, token_hash: str, user_id: str, expires_at: float) -> None:
+        self._run("INSERT INTO auth_sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                  (token_hash, user_id, time.time(), expires_at))
+
+    def get_auth_session(self, token_hash: str) -> dict | None:
+        rows = self._run("SELECT * FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+        return dict(rows[0]) if rows else None
+
+    def delete_auth_session(self, token_hash: str) -> None:
+        self._run("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+
+    def delete_user_sessions(self, user_id: str) -> None:
+        self._run("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+
+    def prune_auth_sessions(self, now: float | None = None) -> int:
+        rows = self._run("DELETE FROM auth_sessions WHERE expires_at < ? RETURNING token_hash",
+                         (now if now is not None else time.time(),))
+        return len(rows)
 
     # ---------- dashboard ----------
     def stats(self) -> dict:

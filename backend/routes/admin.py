@@ -18,16 +18,24 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from backend import auth
 from backend.agents import agent_of_document
 from backend.routes.upload import DOCUMENTS_DIR, documents_metadata
 
 
-def require_admin(x_admin_key: str = Header(default="")):
+def require_admin(request: Request, x_admin_key: str = Header(default="")):
+    """Platform admin access: a signed-in platform admin OR the legacy ADMIN_API_KEY."""
     expected = os.getenv("ADMIN_API_KEY", "")
+    if expected and hmac.compare_digest(x_admin_key.encode(), expected.encode()):
+        return {"via": "key"}
+    user = auth.user_from_request(request)
+    if user:
+        if not user["is_platform_admin"]:
+            raise HTTPException(403, "Platform admin role required")
+        return {"via": "session", "user_id": user["id"]}
     if not expected:
-        raise HTTPException(503, "Admin API disabled: set ADMIN_API_KEY on the backend")
-    if not hmac.compare_digest(x_admin_key.encode(), expected.encode()):
-        raise HTTPException(401, "Wrong or missing X-Admin-Key")
+        raise HTTPException(503, "Admin API disabled: set ADMIN_API_KEY on the backend or sign in as a platform admin")
+    raise HTTPException(401, "Wrong or missing X-Admin-Key")
 
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -35,8 +43,164 @@ router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(requir
 
 @router.get("/stats")
 def stats(request: Request):
-    return {**request.app.state.store.stats(), "documents": len(documents_metadata),
-            "agents": list(request.app.state.agents)}
+    store = request.app.state.store
+    return {**store.stats(), "documents": len(documents_metadata),
+            "agents": list(request.app.state.agents), "users": store.count_users(),
+            "workspaces": len(store.list_workspaces())}
+
+
+# ============================================================
+# USERS & WORKSPACES (Phase 0: accounts, roles, memberships)
+# ============================================================
+class AdminUserCreate(BaseModel):
+    email: str
+    password: str
+    name: str = ""
+    is_platform_admin: bool = False
+    workspace_id: str = "default"
+    role: str = "viewer"
+
+
+class AdminUserUpdate(BaseModel):
+    name: str | None = None
+    disabled: bool | None = None
+    is_platform_admin: bool | None = None
+
+
+class PasswordReset(BaseModel):
+    password: str
+
+
+class WorkspaceCreate(BaseModel):
+    name: str
+
+
+class MemberUpdate(BaseModel):
+    role: str
+
+
+def _user_with_workspaces(store, user: dict) -> dict:
+    return {**auth.public_user(user), "workspaces": store.list_user_workspaces(user["id"])}
+
+
+def _valid_role(role: str) -> str:
+    if role not in auth.ROLES:
+        raise HTTPException(400, f"Unknown role '{role}'. Valid roles: {', '.join(auth.ROLES)}")
+    return role
+
+
+@router.get("/users")
+def list_users(request: Request):
+    store = request.app.state.store
+    return [_user_with_workspaces(store, u) for u in store.list_users()]
+
+
+@router.post("/users")
+def create_user(request: Request, body: AdminUserCreate):
+    store = request.app.state.store
+    email = auth.validate_email(body.email)
+    password = auth.validate_password(body.password)
+    _valid_role(body.role)
+    if not store.get_workspace(body.workspace_id):
+        raise HTTPException(400, f"Unknown workspace '{body.workspace_id}'")
+    if store.get_user_by_email(email):
+        raise HTTPException(409, "An account with this email already exists")
+    name = (body.name or "").strip()[:80] or email.split("@")[0]
+    user = store.create_user(email, name, auth.hash_password(password),
+                             is_platform_admin=body.is_platform_admin)
+    if not user:
+        raise HTTPException(409, "An account with this email already exists")
+    store.add_member(body.workspace_id, user["id"], body.role)
+    return _user_with_workspaces(store, user)
+
+
+@router.put("/users/{user_id}")
+def update_user(user_id: str, body: AdminUserUpdate, request: Request):
+    store = request.app.state.store
+    target = store.get_user(user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    actor = auth.user_from_request(request)
+    fields = {}
+    if body.name is not None:
+        fields["name"] = body.name.strip()[:80]
+    if body.disabled is not None:
+        if body.disabled and actor and actor["id"] == user_id:
+            raise HTTPException(400, "You cannot disable your own account")
+        if (body.disabled and target["is_platform_admin"] and not target["disabled"]
+                and store.count_platform_admins() <= 1):
+            raise HTTPException(400, "At least one enabled platform admin is required")
+        fields["disabled"] = int(body.disabled)
+    if body.is_platform_admin is not None:
+        if not body.is_platform_admin and actor and actor["id"] == user_id:
+            raise HTTPException(400, "You cannot remove your own platform-admin role")
+        if (not body.is_platform_admin and target["is_platform_admin"] and not target["disabled"]
+                and store.count_platform_admins() <= 1):
+            raise HTTPException(400, "At least one enabled platform admin is required")
+        fields["is_platform_admin"] = int(body.is_platform_admin)
+    updated = store.update_user(user_id, **fields) if fields else target
+    if fields.get("disabled"):
+        store.delete_user_sessions(user_id)       # a disabled user's open sessions stop working
+    return _user_with_workspaces(store, updated)
+
+
+@router.post("/users/{user_id}/password")
+def reset_password(user_id: str, body: PasswordReset, request: Request):
+    store = request.app.state.store
+    if not store.get_user(user_id):
+        raise HTTPException(404, "User not found")
+    password = auth.validate_password(body.password)
+    store.update_user(user_id, password_hash=auth.hash_password(password))
+    store.delete_user_sessions(user_id)            # old sessions can no longer use the account
+    return {"ok": True}
+
+
+@router.get("/workspaces")
+def list_workspaces(request: Request):
+    store = request.app.state.store
+    out = []
+    for workspace in store.list_workspaces():
+        members = store.list_members(workspace["id"])
+        out.append({**workspace, "members": members, "member_count": len(members)})
+    return out
+
+
+@router.post("/workspaces")
+def create_workspace(body: WorkspaceCreate, request: Request):
+    store = request.app.state.store
+    name = (body.name or "").strip()[:80]
+    if not name:
+        raise HTTPException(400, "Workspace name must not be empty")
+    actor = auth.user_from_request(request)
+    workspace = store.create_workspace(name, owner_id=actor["id"] if actor else None)
+    return {**workspace, "members": store.list_members(workspace["id"])}
+
+
+@router.put("/workspaces/{workspace_id}/members/{user_id}")
+def set_workspace_member(workspace_id: str, user_id: str, body: MemberUpdate, request: Request):
+    store = request.app.state.store
+    if not store.get_workspace(workspace_id):
+        raise HTTPException(404, "Workspace not found")
+    if not store.get_user(user_id):
+        raise HTTPException(404, "User not found")
+    role = _valid_role(body.role)
+    current = store.get_membership(workspace_id, user_id)
+    if current and current["role"] == "owner" and role != "owner" and store.count_workspace_owners(workspace_id) <= 1:
+        raise HTTPException(400, "A workspace needs at least one owner")
+    store.add_member(workspace_id, user_id, role)
+    return {"workspace_id": workspace_id, "members": store.list_members(workspace_id)}
+
+
+@router.delete("/workspaces/{workspace_id}/members/{user_id}")
+def remove_workspace_member(workspace_id: str, user_id: str, request: Request):
+    store = request.app.state.store
+    current = store.get_membership(workspace_id, user_id)
+    if not current:
+        raise HTTPException(404, "Member not found")
+    if current["role"] == "owner" and store.count_workspace_owners(workspace_id) <= 1:
+        raise HTTPException(400, "A workspace needs at least one owner")
+    store.remove_member(workspace_id, user_id)
+    return {"workspace_id": workspace_id, "members": store.list_members(workspace_id)}
 
 
 @router.get("/sessions")

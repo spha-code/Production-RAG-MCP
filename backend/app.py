@@ -322,6 +322,10 @@ async def lifespan(app: FastAPI):
     ghosts = app.state.store.prune_empty_sessions()
     if ghosts:
         print(f"🧹 Removed {ghosts} session(s) that never got a message")
+    app.state.store.ensure_default_workspace()
+    app.state.store.prune_auth_sessions()
+    if app.state.store.count_users() == 0:
+        print("🔐 No accounts yet — open /admin.html to create the owner account")
     # Specialist agents (agents.json) and their description embeddings for routing
     app.state.agents = load_agents()
     specialists = [a for a in app.state.agents.values() if a.id != GENERAL]
@@ -331,7 +335,8 @@ async def lifespan(app: FastAPI):
     print(f"🤖 Agents: {', '.join(app.state.agents)}")
     app.state.rate_limiter = security.RateLimiter()
     if not os.getenv("ADMIN_API_KEY"):
-        print("⚠️ ADMIN_API_KEY is not set: the admin page is off and anyone can delete documents")
+        print("ℹ️ ADMIN_API_KEY is not set: /admin works for signed-in platform admins; "
+              "document deletion stays open until accounts or a key are configured")
     
     # 2. Initialize ChromaDB
     # Absolute path: Chroma caches clients per path string, so a relative
@@ -525,6 +530,9 @@ if upload_router:
 
 from backend.routes.admin import router as admin_router  # noqa: E402
 app.include_router(admin_router)
+
+from backend.routes.auth import router as auth_router  # noqa: E402
+app.include_router(auth_router)
 
 # ---------- ENDPOINTS ----------
 

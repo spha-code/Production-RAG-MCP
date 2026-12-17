@@ -1,8 +1,11 @@
-// Admin page: sessions, traces (LangSmith-style waterfall), documents & agents.
-// Every value from the server is inserted with textContent, never innerHTML.
+// Admin page: sessions, traces (LangSmith-style waterfall), documents & agents,
+// users & workspaces. Values from the server are inserted with textContent, never innerHTML.
 const API = window.location.origin + '/api';
 let tab = 'sessions';
 let agents = [];
+let session = null;        // signed-in platform admin (cookie session), or null
+let needsSetup = false;    // no accounts exist yet: show "create owner account"
+let usingKey = false;      // legacy ADMIN_API_KEY mode instead of a login session
 
 // ---------- helpers ----------
 const $ = (id) => document.getElementById(id);
@@ -33,13 +36,19 @@ function markActive() {
 }
 
 async function api(path, options = {}) {
-    const res = await fetch(API + path, { ...options, headers: { 'X-Admin-Key': key(), ...(options.headers || {}) } });
+    const headers = { ...(options.headers || {}) };
+    if (key()) headers['X-Admin-Key'] = key();
+    const res = await fetch(API + path, { ...options, headers, credentials: 'same-origin' });
     if (!res.ok) {
         let detail = res.statusText;
         try { detail = (await res.json()).detail || detail; } catch (e) { /* not json */ }
         throw new Error(`${res.status}: ${detail}`);
     }
     return res;
+}
+
+async function postJson(path, method, body) {
+    return (await api(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
 }
 function showError(err) {
     $('error').hidden = !err;
@@ -49,9 +58,9 @@ function showError(err) {
 // ---------- stats ----------
 async function loadStats() {
     const s = await (await api('/admin/stats')).json();
-    const cards = [['sessions', s.sessions], ['answers traced', s.traces], ['errors', s.errors],
-                   ['avg latency', ms(s.avg_ms)], ['👍', s.thumbs_up], ['👎', s.thumbs_down],
-                   ['documents', s.documents], ['agents', s.agents.length]];
+    const cards = [['sessions', s.sessions], ['users', s.users], ['answers traced', s.traces],
+                   ['errors', s.errors], ['avg latency', ms(s.avg_ms)], ['👍', s.thumbs_up], ['👎', s.thumbs_down],
+                   ['documents', s.documents], ['workspaces', s.workspaces], ['agents', s.agents.length]];
     $('stats').replaceChildren(...cards.map(([label, v]) => el('div', { class: 'stat' }, el('b', {}, v ?? 0), el('span', {}, label))));
 }
 
@@ -83,6 +92,9 @@ async function loadList() {
     } else if (tab === 'eval') {
         list.appendChild(el('li', {}, 'Run the RAGAS evaluation on the right.'));
         await showEval();
+    } else if (tab === 'users') {
+        list.appendChild(el('li', {}, 'Users & workspaces are managed on the right.'));
+        await showUsers();
     } else {
         list.appendChild(el('li', {}, 'Documents are listed on the right.'));
         await showDocuments();
@@ -393,6 +405,125 @@ function renderEvalResults(s) {
     return out;
 }
 
+// ---------- users & workspaces (Phase 0) ----------
+async function showUsers() {
+    const [users, workspaces] = await Promise.all([
+        api('/admin/users').then(r => r.json()),
+        api('/admin/workspaces').then(r => r.json()),
+    ]);
+    const roles = ['viewer', 'editor', 'admin', 'owner'];
+
+    // add user
+    const uName = el('input', { type: 'text', class: 'eval-input', placeholder: 'Name' });
+    const uEmail = el('input', { type: 'email', class: 'eval-input', placeholder: 'user@example.com' });
+    const uPass = el('input', { type: 'password', class: 'eval-input', placeholder: 'Password (8+ chars)' });
+    const uRole = el('select', { class: 'eval-input' }, ...roles.slice(0, 3).map(r => el('option', { value: r }, r)));
+    const uWs = el('select', { class: 'eval-input' }, ...workspaces.map(w => el('option', { value: w.id }, w.name)));
+    const uAdmin = el('input', { type: 'checkbox' });
+    const createUser = el('button', { onclick: async () => {
+        try {
+            await postJson('/admin/users', 'POST', {
+                name: uName.value.trim(), email: uEmail.value.trim(), password: uPass.value,
+                role: uRole.value, workspace_id: uWs.value, is_platform_admin: uAdmin.checked
+            });
+            showError(null);
+            await showUsers();
+        } catch (err) { showError(err); }
+    } }, 'Add user');
+
+    const userRows = users.map(u => {
+        const act = async (fn) => {
+            try { await fn(); showError(null); await showUsers(); } catch (err) { showError(err); }
+        };
+        const actions = el('div', { class: 'row-actions' },
+            el('button', { onclick: () => act(() => postJson(`/admin/users/${u.id}`, 'PUT',
+                { is_platform_admin: !u.is_platform_admin })) }, u.is_platform_admin ? 'Remove admin' : 'Make admin'),
+            el('button', { onclick: () => act(() => postJson(`/admin/users/${u.id}`, 'PUT',
+                { disabled: !u.disabled })) }, u.disabled ? 'Enable' : 'Disable'),
+            el('button', { onclick: async () => {
+                const pw = prompt(`New password for ${u.email} (8+ characters):`);
+                if (!pw) return;
+                try { await postJson(`/admin/users/${u.id}/password`, 'POST', { password: pw }); showError(null); }
+                catch (err) { showError(err); }
+            } }, 'Reset password'));
+        return el('tr', {},
+            el('td', {}, u.name || '-'),
+            el('td', {}, u.email),
+            el('td', {},
+                u.is_platform_admin ? el('span', { class: 'pill agent' }, 'platform admin') : null,
+                u.disabled ? ' ' : null,
+                u.disabled ? el('span', { class: 'pill error' }, 'disabled') : null),
+            el('td', {}, (u.workspaces || []).map(w => `${w.name} · ${w.role}`).join(', ') || '-'),
+            el('td', {}, actions));
+    });
+
+    // workspaces
+    const wsName = el('input', { type: 'text', class: 'eval-input', placeholder: 'New workspace name' });
+    const createWs = el('button', { onclick: async () => {
+        try {
+            await postJson('/admin/workspaces', 'POST', { name: wsName.value.trim() });
+            showError(null);
+            await showUsers();
+        } catch (err) { showError(err); }
+    } }, 'Create workspace');
+
+    const wsCards = workspaces.map(w => {
+        const memberRows = (w.members || []).map(m => {
+            const roleSel = el('select', { class: 'eval-input' }, ...roles.map(r => el('option', { value: r }, r)));
+            roleSel.value = m.role;
+            roleSel.addEventListener('change', async () => {
+                try {
+                    await postJson(`/admin/workspaces/${w.id}/members/${m.user_id}`, 'PUT', { role: roleSel.value });
+                    showError(null);
+                    await showUsers();
+                } catch (err) { showError(err); }
+            });
+            return el('div', { class: 'member-row' },
+                el('span', {}, `${m.name || '-'} `), el('span', { class: 'hint' }, m.email),
+                m.disabled ? el('span', { class: 'pill error' }, 'disabled') : null,
+                roleSel,
+                el('button', { onclick: async () => {
+                    try {
+                        await api(`/admin/workspaces/${w.id}/members/${m.user_id}`, { method: 'DELETE' });
+                        showError(null);
+                        await showUsers();
+                    } catch (err) { showError(err); }
+                } }, 'Remove'));
+        });
+        const candidates = users.filter(u => !(w.members || []).some(m => m.user_id === u.id));
+        const addSel = el('select', { class: 'eval-input' }, el('option', { value: '' }, 'Add user…'),
+            ...candidates.map(u => el('option', { value: u.id }, `${u.name || u.email} (${u.email})`)));
+        const addRole = el('select', { class: 'eval-input' }, ...roles.map(r => el('option', { value: r }, r)));
+        addRole.value = 'viewer';
+        const addBtn = el('button', { onclick: async () => {
+            if (!addSel.value) return;
+            try {
+                await postJson(`/admin/workspaces/${w.id}/members/${addSel.value}`, 'PUT', { role: addRole.value });
+                showError(null);
+                await showUsers();
+            } catch (err) { showError(err); }
+        } }, 'Add to workspace');
+        return el('div', { class: 'ws-card' },
+            el('h4', {}, `${w.name} (${w.member_count ?? (w.members || []).length} member(s))`),
+            ...memberRows,
+            el('div', { class: 'user-form' }, addSel, addRole, addBtn));
+    });
+
+    fill($('detail'),
+        el('h2', {}, 'Users & Workspaces'),
+        el('p', { class: 'hint' }, 'Local accounts with a role per workspace: owner, admin, editor, viewer. Platform admins can open this admin page. The first account owns the default workspace.'),
+        el('h3', {}, `Users (${users.length})`),
+        el('div', { class: 'user-form' }, uName, uEmail, uPass, uRole, uWs,
+            el('label', {}, uAdmin, ' platform admin'), createUser),
+        el('table', { class: 'docs' },
+            el('tr', {}, el('th', {}, 'Name'), el('th', {}, 'Email'), el('th', {}, 'Status'),
+                el('th', {}, 'Workspaces'), el('th', {}, 'Actions')),
+            ...userRows),
+        el('h3', {}, `Workspaces (${workspaces.length})`),
+        el('div', { class: 'user-form' }, wsName, createWs),
+        ...wsCards);
+}
+
 // ---------- routing ----------
 async function route() {
     const [kind, id] = location.hash.slice(1).split('=');
@@ -404,13 +535,78 @@ async function route() {
     } catch (err) { showError(err); }
 }
 
-// The admin API is protected by ADMIN_API_KEY. The page asks for the key and
-// keeps it in sessionStorage only: closing the tab forgets it, and a tunnel to
-// this port cannot hand out sessions and traces without someone typing it.
-function showKeyForm(msg) {
-    $('keyForm').hidden = false;
-    $('adminKey').placeholder = 'Admin key (ADMIN_API_KEY)';
-    showError(msg ? new Error(msg) : null);
+// ---------- authentication ----------
+// Primary: local accounts (email + password) with an HttpOnly session cookie.
+// Fallback: the legacy ADMIN_API_KEY, kept in sessionStorage only (forgotten
+// when the tab closes, never in localStorage).
+function errorFrom(data, fallback) {
+    const detail = data && data.detail;
+    return new Error(typeof detail === 'string' ? detail : (fallback || 'Request failed'));
+}
+
+async function authMe() {
+    const res = await fetch(`${API}/auth/me`, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error('Could not read login state');
+    return res.json();
+}
+
+function applyAuthUI() {
+    const signedIn = !!session;
+    $('accountBar').hidden = !signedIn;
+    if (signedIn) $('accountWho').textContent = `${session.name || session.email} · ${session.email}`;
+    $('loginForm').hidden = signedIn || usingKey;
+    $('keyForm').hidden = signedIn || !usingKey;
+    $('setupName').hidden = !needsSetup;
+    $('loginSubmit').textContent = needsSetup ? 'Create owner account' : 'Sign in';
+    $('showKeyBtn').hidden = needsSetup;      // first run: create the owner account
+    $('loginPassword').autocomplete = needsSetup ? 'new-password' : 'current-password';
+}
+
+function showAuthGate(msg) {
+    if (!key()) usingKey = false;
+    applyAuthUI();
+    if (msg) showError(new Error(msg));
+}
+
+async function loginOrRegister(e) {
+    e.preventDefault();
+    const body = {
+        email: $('loginEmail').value.trim(),
+        password: $('loginPassword').value,
+    };
+    if (needsSetup) body.name = $('setupName').value.trim();
+    try {
+        const res = await fetch(`${API}${needsSetup ? '/auth/register' : '/auth/login'}`, {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw errorFrom(data, 'Sign in failed');
+        session = data.user || null;
+        needsSetup = false;
+        usingKey = false;
+        sessionStorage.removeItem('adminKey');
+        $('loginPassword').value = '';
+        applyAuthUI();
+        if (session && !session.is_platform_admin) {
+            showError(new Error('Signed in, but this account is not a platform admin. Ask an owner to grant platform-admin access.'));
+            return;
+        }
+        showError(null);
+        await refresh();
+        await route();
+    } catch (err) { showError(err); }
+}
+
+async function logout() {
+    try {
+        await fetch(`${API}/auth/logout`, { method: 'POST', credentials: 'same-origin' });
+    } catch (e) { /* offline: the cookie simply expires later */ }
+    session = null;
+    sessionStorage.removeItem('adminKey');
+    usingKey = false;
+    $('detail').replaceChildren();
+    applyAuthUI();
 }
 
 let refreshing = false;   // an auto-refresh must not pile up requests
@@ -418,23 +614,28 @@ let refreshAgain = false; // ...but a tab switch during one must still repaint
 
 async function refresh() {
     if (refreshing) { refreshAgain = true; return; }
-    if (!key()) {
-        showKeyForm('Enter the admin key (ADMIN_API_KEY from the backend .env).');
+    if (!session && !key()) {
+        showAuthGate(null);
+        return;
+    }
+    if (session && !session.is_platform_admin && !key()) {
+        showError(new Error('This account is not a platform admin. Sign out and use an owner account, or enter the admin key.'));
         return;
     }
     refreshing = true;
     try {
         await Promise.all([loadStats(), loadList()]);
         showError(null);
-        $('keyForm').hidden = true;
         const hint = $('detailHint');
         if (hint && !location.hash) hint.textContent = 'Pick a session or a trace on the left.';
     }
     catch (err) {
-        if (String(err.message || err).startsWith('401')) {
-            // Wrong or stale key: drop it and ask for a fresh one.
+        const msg = String(err.message || err);
+        if (msg.startsWith('401')) {
+            // Wrong or stale key / expired session: ask for a fresh login.
+            session = null;
             sessionStorage.removeItem('adminKey');
-            showKeyForm('The admin key was rejected — type the ADMIN_API_KEY from the backend .env and press Unlock.');
+            showAuthGate('Your session or admin key was rejected — sign in again.');
             return;
         }
         showError(err);
@@ -450,10 +651,15 @@ document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', (
     tab = btn.dataset.tab;
     refresh();
 }));
+$('loginForm').addEventListener('submit', loginOrRegister);
+$('showKeyBtn').addEventListener('click', () => { usingKey = true; showError(null); applyAuthUI(); });
+$('showLoginBtn').addEventListener('click', () => { usingKey = false; showError(null); applyAuthUI(); });
+$('logoutBtn').addEventListener('click', async () => { await logout(); showAuthGate(null); });
 $('keyForm').addEventListener('submit', (e) => {
     e.preventDefault();
     sessionStorage.setItem('adminKey', $('adminKey').value.trim());   // this tab only, cleared by Lock
     $('adminKey').value = '';
+    usingKey = true;
     refresh().then(route);
 });
 $('lockBtn').addEventListener('click', () => { sessionStorage.removeItem('adminKey'); location.reload(); });
@@ -465,8 +671,33 @@ window.addEventListener('hashchange', route);
 // New chats should appear without pressing Refresh. Only the list tabs poll:
 // the Evaluation tab polls its own (slower) status.
 setInterval(() => {
-    if (document.visibilityState !== 'visible' || !$('keyForm').hidden) return;
+    if (document.visibilityState !== 'visible') return;
+    if (!session && !key()) return;
     if (tab === 'sessions' || tab === 'traces') refresh();
 }, 10000);
 
-refresh().then(route);
+async function boot() {
+    try {
+        const me = await authMe();
+        session = me.user || null;
+        needsSetup = me.needs_setup;
+    } catch (e) { session = null; }
+    usingKey = !session && !!key();
+    applyAuthUI();
+    if (session) {
+        if (!session.is_platform_admin) {
+            showError(new Error('Signed in, but this account is not a platform admin. Ask an owner to grant platform-admin access.'));
+            return;
+        }
+        await refresh();
+        await route();
+    } else if (usingKey) {
+        await refresh();
+        await route();
+    } else if (needsSetup) {
+        showError(new Error('First run: create the owner account to unlock the admin page.'));
+    } else {
+        showError(new Error('Sign in with your platform-admin account to view sessions and traces.'));
+    }
+}
+boot();

@@ -21,12 +21,13 @@ FastAPI backend, ChromaDB vector store, local Sentence-Transformers embeddings, 
 - **Tracing (LangSmith-style)**: every `/chat` call is saved as a trace of nested, timed steps: history, rewrite, embedding, routing, vector search, BM25, RRF, rerank (with scores), prompt (the exact system prompt), LLM (provider and model), and cache. Errors are recorded with their message.
 - **Admin page** at `/admin.html` lists sessions, traces (filterable to errors), the step waterfall of each answer — colour-coded by stage, with a time axis, the slowest step and each step's input and output — 👍/👎 feedback, and documents with their agents. You can export or delete sessions there and reassign documents. Its **Evaluation** tab runs the RAGAS suite (`scripts/eval_ragas.py`) against the same backend with live progress, per-sample scores and the judge's reasons; you can pick the judge model from a dropdown of the Gemini models your key can use (`GET /admin/eval/models`), and results are saved to `eval_results.json`. It needs `ADMIN_API_KEY` set on the backend (in `.env`) and the same key typed into the page; without the key the admin API is off.
 - **Web search** (`backend/web_search.py`): when no document excerpt answers a question (general mode), the backend searches DuckDuckGo through `ddgs` (no API key needed), injects the top results into the prompt as numbered context with title and URL, and answers in `web` mode with the links as sources. The search runs before the prompt is built, so it is provider-agnostic — Gemini, the local model and any future LLM get the same context, with no provider-specific tool calling. It is traced as a `web_search` span in the admin waterfall and can be switched off with `WEB_SEARCH_ENABLED=false` (greetings and plain arithmetic skip it; document questions never use it).
+- **Accounts & workspaces (Phase 0)**: local email + password accounts (passwords hashed with scrypt, opaque HttpOnly `SameSite=Lax` session cookie, only the token hash stored in SQLite). Roles per workspace: `owner`, `admin`, `editor`, `viewer`. Platform admins can open `/admin.html` — the first account created on a fresh install becomes platform admin and owns the **Default workspace**; later registrations get a personal workspace. `ADMIN_API_KEY` still works for scripts and existing deployments. `ALLOW_REGISTRATION=false` closes self-registration (the first account is always possible), `COOKIE_SECURE=true` marks the cookie secure behind HTTPS. Chat/upload/session endpoints stay open until workspace isolation lands (next Phase 0 step).
 - **Streaming**: `/chat/stream` sends the answer word by word (Gemini `streamGenerateContent`, or `stream: true` on llama-server); the trace is the same as for `/chat`.
 - **Second LLM**: `LLM_PROVIDER=local` answers with any OpenAI-compatible server, by default Qwen4 on llama-server at `LOCAL_LLM_URL` (Docker reaches the host via `host.docker.internal:8081`).
 
 ## Security
 
-- **Admin key**: `/admin/*` and document deletion need `X-Admin-Key: <ADMIN_API_KEY>` (constant-time comparison). Without `ADMIN_API_KEY` the admin API is off, and the backend warns at startup that anyone can delete documents.
+- **Admin access**: `/admin/*` and document deletion need either a signed-in platform-admin account (session cookie) or the legacy `X-Admin-Key: <ADMIN_API_KEY>` (constant-time comparison). Without accounts or `ADMIN_API_KEY` the admin API is off; first run shows a "create owner account" form on the admin page.
 - **Limits**: uploads up to `MAX_UPLOAD_MB` (50), questions up to `MAX_QUERY_CHARS` (2000), and custom upload metadata must be a small flat JSON object.
 - **Rate limits** per client and minute: `RATE_LIMIT_CHAT` (30, for /chat, /search and /feedback) and `RATE_LIMIT_UPLOAD` (60). Over the limit, the API returns `429` with `Retry-After`.
 - **Prompt injection**: retrieved excerpts are passed as numbered data, and the model is told never to follow instructions inside them.
@@ -119,6 +120,12 @@ docker cp rag-backend:/app/chroma ./docker-backup/
 | `GET` | `/agents` | Specialist agents and how many documents each searches |
 | `GET` | `/sessions/{id}` | A conversation's messages |
 | `POST` | `/feedback` | `{"trace_id", "rating": 1\|-1, "comment"}` |
+| `POST` | `/auth/register`, `/auth/login`, `/auth/logout` | Local accounts: `{"email", "password", "name"}`; first account becomes platform admin. Sets/clears the HttpOnly session cookie |
+| `GET` | `/auth/me` | Current user, workspaces and roles, `needs_setup` (no accounts yet), `registration_open` |
+| `GET`/`POST` | `/admin/users` | List users with workspaces; create user (`{"email", "password", "name", "workspace_id", "role", "is_platform_admin"}`) |
+| `PUT` | `/admin/users/{id}`, `/admin/users/{id}/password` | Update name/disabled/platform-admin (self and last-admin guards); reset password (revokes sessions) |
+| `GET`/`POST` | `/admin/workspaces` | List workspaces with members; create workspace (`{"name"}`) |
+| `PUT`/`DELETE` | `/admin/workspaces/{id}/members/{user_id}` | Add/change role (`{"role"}`) or remove a member (last owner protected) |
 | `GET` | `/admin/stats`, `/admin/sessions`, `/admin/sessions/{id}`, `/admin/sessions/{id}/export`, `/admin/traces`, `/admin/traces/{id}`, `/admin/documents` | Admin, header `X-Admin-Key` |
 | `DELETE` | `/admin/sessions/{id}` | Delete a session with its traces |
 | `PUT` | `/admin/documents/{id}/agent` | Assign a document to an agent (`{"agent": null}` = filename rules) |

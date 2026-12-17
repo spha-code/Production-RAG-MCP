@@ -73,6 +73,11 @@ def limit_upload(request: Request) -> None:
     request.app.state.rate_limiter.check(request, "upload", _int("RATE_LIMIT_UPLOAD", 60))
 
 
+def limit_auth(request: Request) -> None:
+    """Login/registration attempts per client per minute (brute-force guard)."""
+    request.app.state.rate_limiter.check(request, "auth", _int("RATE_LIMIT_AUTH", 30))
+
+
 def check_query(query: str) -> str:
     query = (query or "").strip()
     if not query:
@@ -83,7 +88,13 @@ def check_query(query: str) -> str:
 
 
 def require_admin_if_configured(request: Request) -> None:
-    """Destructive document actions need the admin key once one is configured."""
+    """Destructive document actions need the admin key once one is configured
+    (or a signed-in platform admin)."""
+    from backend import auth                      # local import: auth imports fastapi only
+
+    user = auth.user_from_request(request)
+    if user and user.get("is_platform_admin"):
+        return
     expected = os.getenv("ADMIN_API_KEY", "")
     if not expected:
         return

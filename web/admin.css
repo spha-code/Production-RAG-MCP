@@ -10,8 +10,21 @@ button { font: inherit; cursor: pointer; }
 .tab.active, .tab:hover { background: #3b434b; color: #fff; }
 .key-form { margin-left: auto; display: flex; gap: 6px; }
 .key-form[hidden] { display: none; }
-.key-form input { padding: 5px 8px; border-radius: 6px; border: 0; width: 220px; }
+.key-form input { padding: 5px 8px; border-radius: 6px; border: 0; width: 170px; }
 .key-form button { border: 0; border-radius: 6px; padding: 5px 10px; }
+.key-form .link-btn { background: transparent; color: #d0d7de; text-decoration: underline; padding: 5px 4px; }
+.key-form .link-btn:hover { color: #fff; }
+.account-bar { margin-left: auto; display: flex; align-items: center; gap: 10px; font-size: 13px; color: #d0d7de; }
+.account-bar[hidden] { display: none; }
+.account-bar button { border: 0; border-radius: 6px; padding: 5px 10px; }
+.user-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0 12px; }
+.user-form .eval-input { min-width: 150px; }
+.row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.row-actions button { border: 1px solid #d0d7de; background: #f6f8fa; border-radius: 6px; padding: 2px 8px; font-size: 12px; }
+.ws-card { border: 1px solid #eaeef2; border-radius: 8px; padding: 10px 12px; margin: 8px 0; }
+.ws-card h4 { margin: 0 0 6px; }
+.member-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 4px 0; font-size: 13px; }
+.member-row .eval-input { min-width: 100px; padding: 3px 6px; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; padding: 12px 20px; }
 .stat { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 8px 14px; min-width: 0; }
 .stat b { display: block; font-size: 20px; }
