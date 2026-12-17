@@ -26,6 +26,10 @@ def no_web_search_by_default(monkeypatch):
     # Connector syncs in tests are triggered explicitly (sync endpoint or
     # run_due_once), never by a timer firing mid-test.
     monkeypatch.setenv("CONNECTOR_POLL_SECONDS", "3600")
+    # Never let a developer's real PostgreSQL/Redis URLs redirect the test
+    # suite. Tests for those backends opt in explicitly (test_postgres_store.py).
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
 
 
 def _prepare_tmp(tmp_path, monkeypatch):

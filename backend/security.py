@@ -45,9 +45,11 @@ def client_ip(request: Request) -> str:
 
 
 class RateLimiter:
-    """Sliding one-minute window per (client, bucket), stored in SQLite so limits
-    survive restarts and are shared by every backend process using the same DB.
-    (Swap for Redis when the deployment moves to several hosts.)"""
+    """Sliding one-minute window per (client, bucket), stored in the metadata DB
+    so limits survive restarts and are shared by every backend process using the
+    same database. When REDIS_URL is configured, RedisRateLimiter takes over."""
+
+    backend = "database"
 
     def __init__(self, store=None):
         self._store = store
@@ -67,6 +69,57 @@ class RateLimiter:
             raise HTTPException(429, f"Too many requests: limit is {per_minute} per minute. Retry in {retry} s.",
                                 headers={"Retry-After": str(max(1, retry))})
         self._store.add_rate_event(key, bucket, now)
+
+
+class RedisRateLimiter:
+    """One-minute fixed-window limits in Redis (INCR + PEXPIRE, atomic via a
+    MULTI/EXEC pipeline), shared across any number of backend hosts/replicas."""
+
+    backend = "redis"
+
+    def __init__(self, url: str | None = None, client=None, prefix: str = "rag:rate"):
+        if client is None:
+            import redis
+            client = redis.Redis.from_url(
+                url or os.getenv("REDIS_URL", ""), decode_responses=True,
+                socket_timeout=2, socket_connect_timeout=2)
+        self._redis = client
+        self._prefix = prefix
+
+    def ping(self) -> bool:
+        return bool(self._redis.ping())
+
+    def check(self, request: Request, bucket: str, per_minute: int) -> None:
+        if per_minute <= 0:
+            return
+        now = time.time()
+        window = int(now // 60)
+        key = f"{self._prefix}:{bucket}:{client_ip(request)}:{window}"
+        pipe = self._redis.pipeline(transaction=True)
+        pipe.incr(key)
+        pipe.pexpire(key, 61_000)          # keys are per window minute; expire shortly after
+        count = int(pipe.execute()[0])
+        if count > per_minute:
+            retry = max(1, int(60 - (now % 60)) + 1)
+            raise HTTPException(429, f"Too many requests: limit is {per_minute} per minute. Retry in {retry} s.",
+                                headers={"Retry-After": str(retry)})
+
+
+def make_rate_limiter(store):
+    """Redis when REDIS_URL is configured and reachable, else the database
+    limiter. A Redis outage falls back to the database rather than disabling
+    rate limits; REDIS_URL itself is never printed (it may contain a password)."""
+    url = os.getenv("REDIS_URL", "").strip()
+    if url:
+        try:
+            limiter = RedisRateLimiter(url)
+            limiter.ping()
+            print("Rate limiting: Redis")
+            return limiter
+        except Exception as exc:
+            print(f"WARNING: Redis rate limiter unavailable ({type(exc).__name__}); "
+                  "falling back to database rate limiting")
+    return RateLimiter(store)
 
 
 def limit_chat(request: Request) -> None:

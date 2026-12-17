@@ -10,6 +10,7 @@ RAG_DB_PATH to change it) holds:
   feedback  thumbs up/down (+ comment) on an answer, keyed by trace
 """
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -17,6 +18,7 @@ import uuid
 from pathlib import Path
 
 from backend import privacy
+from backend.pg_store import PostgresConnection, pg_schema
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -168,11 +170,24 @@ def _load(text):
 
 
 class Store:
-    def __init__(self, path: str):
+    def __init__(self, path: str, database_url: str | None = None):
+        """SQLite file by default; PostgreSQL when DATABASE_URL (or database_url)
+        is a postgres:// / postgresql:// DSN. The same methods and schema work
+        on both backends."""
+        dsn = database_url if database_url is not None else os.getenv("DATABASE_URL", "")
+        self.backend = "postgres" if dsn.lower().startswith(("postgres://", "postgresql://")) else "sqlite"
+        self._lock = threading.Lock()
+        if self.backend == "postgres":
+            self.path = None
+            self._db = PostgresConnection(dsn)
+            with self._lock:
+                self._db.executescript(pg_schema(SCHEMA))
+                self._db.commit()
+            return
+        self.path = path
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
-        self._lock = threading.Lock()
         with self._lock:
             self._db.execute("PRAGMA foreign_keys = ON")
             self._db.execute("PRAGMA journal_mode = WAL")
@@ -181,6 +196,8 @@ class Store:
 
     def _migrate(self) -> None:
         """Additive migrations for databases created by older versions."""
+        if self.backend == "postgres":
+            return          # schema above is always created with the current columns
         for table in ("sessions", "traces"):
             cols = {row["name"] for row in self._db.execute(f"PRAGMA table_info({table})")}
             if "user_id" not in cols:
@@ -584,7 +601,7 @@ class Store:
         if workspace_id:
             sql += " AND e.workspace_id = ?"
             params.append(workspace_id)
-        sql += " GROUP BY e.user_id ORDER BY cost_usd DESC, requests DESC"
+        sql += " GROUP BY e.user_id, u.email ORDER BY cost_usd DESC, requests DESC"
         rows = [dict(r) for r in self._run(sql, params)]
         for row in rows:
             row["cost_usd"] = round(float(row["cost_usd"]), 6)

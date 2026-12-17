@@ -7,6 +7,10 @@ services:
     env_file:
       - .env
     environment:
+      # Optional data platform (docker compose --profile platform up -d):
+      # leave empty to keep the local SQLite store + database rate limiting.
+      DATABASE_URL: ${DATABASE_URL:-}
+      REDIS_URL: ${REDIS_URL:-}
       # A/B evaluation: RERANK_ENABLED=false docker compose up -d
       RERANK_ENABLED: ${RERANK_ENABLED:-true}
       HYBRID_ENABLED: ${HYBRID_ENABLED:-true}
@@ -60,6 +64,45 @@ services:
     networks:
       - app-net
 
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: rag-postgres
+    profiles: ["platform"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rag}
+      POSTGRES_DB: ${POSTGRES_DB:-rag}
+    ports:
+      - "127.0.0.1:5432:5432"          # localhost only
+    volumes:
+      - rag-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rag} -d ${POSTGRES_DB:-rag}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    networks:
+      - app-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: rag-redis
+    profiles: ["platform"]
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"          # localhost only
+    volumes:
+      - rag-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    networks:
+      - app-net
+
   prometheus:
     image: prom/prometheus:latest
     container_name: rag-prometheus
@@ -94,6 +137,8 @@ volumes:
   rag-documents:
   rag-chroma:
   rag-data:
+  rag-postgres:
+  rag-redis:
 
 networks:
   app-net:

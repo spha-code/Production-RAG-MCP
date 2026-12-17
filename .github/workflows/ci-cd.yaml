@@ -9,6 +9,20 @@ on:
 jobs:
   tests:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: rag_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d rag_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
 
     steps:
       - name: Checkout
@@ -33,9 +47,10 @@ jobs:
           path: ~/.cache/huggingface
           key: hf-models-minilm-ms-marco-v1
 
-      - name: Unit and API tests (pytest, LLM mocked, no network)
+      - name: Unit and API tests (pytest, LLM mocked, no network; real PostgreSQL service)
         env:
           PYTHONUTF8: "1"
+          TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/rag_test
         run: uv run pytest -q
 
   e2e:
