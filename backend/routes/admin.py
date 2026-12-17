@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from backend import auth
+from backend import audit, auth, privacy, usage
 from backend.agents import agent_of_document
 from backend.routes.upload import DOCUMENTS_DIR, documents_metadata
 
@@ -111,6 +111,9 @@ def create_user(request: Request, body: AdminUserCreate):
     if not user:
         raise HTTPException(409, "An account with this email already exists")
     store.add_member(body.workspace_id, user["id"], body.role)
+    audit.log(store, auth.actor_from_request(request), "user.create", target=user["id"],
+              detail={"email": email, "role": body.role, "platform_admin": body.is_platform_admin},
+              workspace_id=body.workspace_id)
     return _user_with_workspaces(store, user)
 
 
@@ -141,6 +144,10 @@ def update_user(user_id: str, body: AdminUserUpdate, request: Request):
     updated = store.update_user(user_id, **fields) if fields else target
     if fields.get("disabled"):
         store.delete_user_sessions(user_id)       # a disabled user's open sessions stop working
+    if fields:
+        audit.log(store, auth.actor_from_request(request), "user.update", target=user_id,
+                  detail={k: (bool(v) if k in ("disabled", "is_platform_admin") else v)
+                          for k, v in fields.items()})
     return _user_with_workspaces(store, updated)
 
 
@@ -152,6 +159,7 @@ def reset_password(user_id: str, body: PasswordReset, request: Request):
     password = auth.validate_password(body.password)
     store.update_user(user_id, password_hash=auth.hash_password(password))
     store.delete_user_sessions(user_id)            # old sessions can no longer use the account
+    audit.log(store, auth.actor_from_request(request), "user.password_reset", target=user_id)
     return {"ok": True}
 
 
@@ -173,6 +181,8 @@ def create_workspace(body: WorkspaceCreate, request: Request):
         raise HTTPException(400, "Workspace name must not be empty")
     actor = auth.user_from_request(request)
     workspace = store.create_workspace(name, owner_id=actor["id"] if actor else None)
+    audit.log(store, auth.actor_from_request(request), "workspace.create", target=workspace["id"],
+              detail={"name": name}, workspace_id=workspace["id"])
     return {**workspace, "members": store.list_members(workspace["id"])}
 
 
@@ -188,6 +198,8 @@ def set_workspace_member(workspace_id: str, user_id: str, body: MemberUpdate, re
     if current and current["role"] == "owner" and role != "owner" and store.count_workspace_owners(workspace_id) <= 1:
         raise HTTPException(400, "A workspace needs at least one owner")
     store.add_member(workspace_id, user_id, role)
+    audit.log(store, auth.actor_from_request(request), "workspace.member_set", target=user_id,
+              detail={"role": role}, workspace_id=workspace_id)
     return {"workspace_id": workspace_id, "members": store.list_members(workspace_id)}
 
 
@@ -200,6 +212,8 @@ def remove_workspace_member(workspace_id: str, user_id: str, request: Request):
     if current["role"] == "owner" and store.count_workspace_owners(workspace_id) <= 1:
         raise HTTPException(400, "A workspace needs at least one owner")
     store.remove_member(workspace_id, user_id)
+    audit.log(store, auth.actor_from_request(request), "workspace.member_remove", target=user_id,
+              detail={"role": current["role"]}, workspace_id=workspace_id)
     return {"workspace_id": workspace_id, "members": store.list_members(workspace_id)}
 
 
@@ -233,8 +247,11 @@ def export_session(request: Request, session_id: str):
 
 @router.delete("/sessions/{session_id}")
 def delete_session(request: Request, session_id: str):
+    session = request.app.state.store.get_session_owner(session_id)
     if not request.app.state.store.delete_session(session_id):
         raise HTTPException(404, "Session not found")
+    audit.log(request.app.state.store, auth.actor_from_request(request), "session.delete",
+              target=session_id, workspace_id=(session or {}).get("workspace_id"))
     return {"deleted": session_id}
 
 
@@ -282,6 +299,9 @@ def assign_agent(request: Request, document_id: str, body: AgentAssignment):
     meta_file = Path(DOCUMENTS_DIR) / document_id / "meta.json"
     if meta_file.exists():
         meta_file.write_text(json.dumps(meta, indent=2))
+    audit.log(request.app.state.store, auth.actor_from_request(request), "doc.agent",
+              target=document_id, detail={"agent": body.agent},
+              workspace_id=meta.get("workspace_id") or "default")
     return {"document_id": document_id, "agent": agent_of_document(meta, request.app.state.agents)}
 
 
@@ -428,7 +448,7 @@ def _run_eval(proc: subprocess.Popen) -> None:
 
 
 @router.post("/eval/run")
-def start_eval(req: EvalRequest):
+def start_eval(req: EvalRequest, request: Request):
     if req.backend and not req.backend.startswith(("http://", "https://")):
         raise HTTPException(400, "backend must be an http(s) URL")
     if not req.model.strip():
@@ -463,17 +483,20 @@ def start_eval(req: EvalRequest):
     with _eval_lock:
         _eval["process"] = proc
     threading.Thread(target=_run_eval, args=(proc,), daemon=True).start()
+    audit.log(request.app.state.store, auth.actor_from_request(request), "eval.start",
+              detail={"model": req.model, "metrics": list(req.metrics), "backend": req.backend or None})
     return _eval_snapshot()
 
 
 @router.post("/eval/stop")
-def stop_eval():
+def stop_eval(request: Request):
     with _eval_lock:
         proc = _eval["process"]
         if _eval["status"] != "running" or proc is None:
             raise HTTPException(409, "No evaluation is running")
         _eval["stopped"] = True
     proc.terminate()
+    audit.log(request.app.state.store, auth.actor_from_request(request), "eval.stop")
     return {"status": "stopping"}
 
 
@@ -481,3 +504,56 @@ def stop_eval():
 def eval_status():
     """Current or last evaluation: status, progress, log tail and scores."""
     return _eval_snapshot()
+
+
+# ============================================================
+# AUDIT LOG, USAGE & LIMITS, RETENTION (Phase 0 · PR 3)
+# ============================================================
+@router.get("/audit")
+def audit_list(request: Request, limit: int = 100, offset: int = 0,
+               workspace_id: str | None = None, action: str | None = None, search: str = ""):
+    """Recent audit events (newest first) plus the distinct action names."""
+    store = request.app.state.store
+    entries = store.list_audit(min(max(limit, 1), 500), max(offset, 0), workspace_id, action, search)
+    return {"entries": entries, "actions": store.audit_actions()}
+
+
+@router.get("/usage")
+def usage_report(request: Request, days: int = 14, workspace_id: str | None = None):
+    """Token/cost usage for the admin page (today, per user, per model, per day)."""
+    return usage.report(request.app.state.store, max(1, min(days, 90)), workspace_id)
+
+
+class WorkspaceLimits(BaseModel):
+    daily_request_quota: int | None = None      # None = env default; 0 = unlimited
+    daily_cost_budget_usd: float | None = None
+
+
+@router.put("/workspaces/{workspace_id}/limits")
+def set_workspace_limits(workspace_id: str, body: WorkspaceLimits, request: Request):
+    store = request.app.state.store
+    if not store.get_workspace(workspace_id):
+        raise HTTPException(404, "Workspace not found")
+    if body.daily_request_quota is not None and body.daily_request_quota < 0:
+        raise HTTPException(400, "daily_request_quota must be >= 0")
+    if body.daily_cost_budget_usd is not None and body.daily_cost_budget_usd < 0:
+        raise HTTPException(400, "daily_cost_budget_usd must be >= 0")
+    workspace = store.update_workspace_limits(workspace_id, body.daily_request_quota,
+                                              body.daily_cost_budget_usd)
+    audit.log(store, auth.actor_from_request(request), "workspace.limits", target=workspace_id,
+              detail=body.model_dump(), workspace_id=workspace_id)
+    req_quota = workspace.get("daily_request_quota")
+    cost_budget = workspace.get("daily_cost_budget_usd")
+    return {**workspace, "effective": {
+        "daily_request_quota": req_quota if req_quota is not None else usage.default_request_quota(),
+        "daily_cost_budget_usd": cost_budget if cost_budget is not None else usage.default_cost_budget(),
+    }}
+
+
+@router.post("/retention/prune")
+def run_retention_now(request: Request):
+    """Delete traces/audit/usage rows past their retention windows, right now."""
+    result = privacy.run_retention(request.app.state.store, "admin")
+    audit.log(request.app.state.store, auth.actor_from_request(request), "retention.prune",
+              detail=result)
+    return result

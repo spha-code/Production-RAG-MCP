@@ -25,6 +25,8 @@ button { font: inherit; cursor: pointer; }
 .ws-card h4 { margin: 0 0 6px; }
 .member-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 4px 0; font-size: 13px; }
 .member-row .eval-input { min-width: 100px; padding: 3px 6px; }
+.stats.compact { padding: 0; margin: 8px 0 14px; }
+.audit-detail { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #57606a; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; padding: 12px 20px; }
 .stat { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 8px 14px; min-width: 0; }
 .stat b { display: block; font-size: 20px; }

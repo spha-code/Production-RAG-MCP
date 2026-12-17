@@ -16,6 +16,8 @@ import time
 import uuid
 from pathlib import Path
 
+from backend import privacy
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, title TEXT, agent TEXT,
@@ -56,7 +58,9 @@ CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     owner_id TEXT,
-    created_at REAL
+    created_at REAL,
+    daily_request_quota INTEGER,
+    daily_cost_budget_usd REAL
 );
 CREATE TABLE IF NOT EXISTS memberships (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -71,11 +75,31 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     created_at REAL,
     expires_at REAL
 );
+CREATE TABLE IF NOT EXISTS usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL, user_id TEXT, workspace_id TEXT, endpoint TEXT, model TEXT, provider TEXT,
+    input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
+    cost_usd REAL DEFAULT 0, latency_ms REAL
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL, user_id TEXT, actor TEXT, workspace_id TEXT,
+    action TEXT, target TEXT, detail TEXT
+);
+CREATE TABLE IF NOT EXISTS rate_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT, bucket TEXT, ts REAL
+);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id, id);
 CREATE INDEX IF NOT EXISTS idx_memberships_user ON memberships(user_id);
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts);
+CREATE INDEX IF NOT EXISTS idx_usage_user_ts ON usage_events(user_id, ts);
+CREATE INDEX IF NOT EXISTS idx_usage_workspace_ts ON usage_events(workspace_id, ts);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+CREATE INDEX IF NOT EXISTS idx_rate_events_key ON rate_events(key, bucket, ts);
 """
 
 
@@ -108,6 +132,11 @@ class Store:
             if "workspace_id" not in cols:
                 self._db.execute(
                     f"ALTER TABLE {table} ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'default'")
+        workspace_cols = {row["name"] for row in self._db.execute("PRAGMA table_info(workspaces)")}
+        if "daily_request_quota" not in workspace_cols:
+            self._db.execute("ALTER TABLE workspaces ADD COLUMN daily_request_quota INTEGER")
+        if "daily_cost_budget_usd" not in workspace_cols:
+            self._db.execute("ALTER TABLE workspaces ADD COLUMN daily_cost_budget_usd REAL")
         self._db.commit()
 
     def _run(self, sql: str, params=()) -> list[sqlite3.Row]:
@@ -201,6 +230,21 @@ class Store:
     # ---------- traces ----------
     def save_trace(self, trace: dict, spans: list[dict],
                    workspace_id: str = "default", user_id: str | None = None):
+        if privacy.enabled():
+            # PII/secrets never reach the stored trace (the live answer is untouched).
+            trace = {
+                **trace,
+                "input": privacy.redact_obj(trace.get("input")),
+                "output": privacy.redact_obj(trace.get("output")),
+                "meta": privacy.redact_obj(trace.get("meta")),
+                "error": privacy.redact(str(trace["error"])) if trace.get("error") else None,
+            }
+            spans = [{
+                **s,
+                "input": privacy.redact_obj(s.get("input")),
+                "output": privacy.redact_obj(s.get("output")),
+                "error": privacy.redact(str(s["error"])) if s.get("error") else None,
+            } for s in spans]
         self._run("""INSERT OR REPLACE INTO traces
             (id, session_id, name, input, output, status, error, started_at, duration_ms, meta,
              user_id, workspace_id)
@@ -381,6 +425,146 @@ class Store:
         rows = self._run("DELETE FROM auth_sessions WHERE expires_at < ? RETURNING token_hash",
                          (now if now is not None else time.time(),))
         return len(rows)
+
+    # ---------- usage, cost, audit, rate limits, retention (Phase 0 · PR 3) ----------
+    def update_workspace_limits(self, workspace_id: str, daily_request_quota=None,
+                                daily_cost_budget_usd=None) -> dict | None:
+        self._run("UPDATE workspaces SET daily_request_quota = ?, daily_cost_budget_usd = ? WHERE id = ?",
+                  (daily_request_quota, daily_cost_budget_usd, workspace_id))
+        return self.get_workspace(workspace_id)
+
+    def add_usage(self, user_id, workspace_id, endpoint, model, provider,
+                  input_tokens, output_tokens, cost_usd, latency_ms) -> None:
+        self._run("INSERT INTO usage_events (ts, user_id, workspace_id, endpoint, model, provider, "
+                  "input_tokens, output_tokens, cost_usd, latency_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  (time.time(), user_id, workspace_id, endpoint, model or "", provider or "",
+                   int(input_tokens or 0), int(output_tokens or 0), float(cost_usd or 0), float(latency_ms or 0)))
+
+    def count_user_requests(self, user_id: str, since: float) -> int:
+        return self._run("SELECT COUNT(*) AS n FROM usage_events WHERE user_id = ? "
+                         "AND endpoint = 'chat' AND ts >= ?", (user_id, since))[0]["n"]
+
+    def workspace_cost_since(self, workspace_id: str, since: float) -> float:
+        row = self._run("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM usage_events "
+                        "WHERE workspace_id = ? AND ts >= ?", (workspace_id, since))[0]
+        return float(row["c"] or 0)
+
+    def usage_totals(self, since: float, workspace_id: str | None = None) -> dict:
+        sql = ("SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens), 0) AS input_tokens, "
+               "COALESCE(SUM(output_tokens), 0) AS output_tokens, COALESCE(SUM(cost_usd), 0) AS cost_usd "
+               "FROM usage_events WHERE ts >= ?")
+        params: list = [since]
+        if workspace_id:
+            sql += " AND workspace_id = ?"
+            params.append(workspace_id)
+        row = dict(self._run(sql, params)[0])
+        row["cost_usd"] = round(float(row["cost_usd"]), 6)
+        return row
+
+    def usage_by_user(self, since: float, workspace_id: str | None = None) -> list[dict]:
+        sql = ("SELECT e.user_id AS user_id, "
+               "COALESCE(u.email, CASE WHEN e.user_id IS NULL THEN 'admin-key' ELSE e.user_id END) AS email, "
+               "COUNT(*) AS requests, COALESCE(SUM(e.input_tokens), 0) AS input_tokens, "
+               "COALESCE(SUM(e.output_tokens), 0) AS output_tokens, COALESCE(SUM(e.cost_usd), 0) AS cost_usd "
+               "FROM usage_events e LEFT JOIN users u ON u.id = e.user_id WHERE e.ts >= ?")
+        params: list = [since]
+        if workspace_id:
+            sql += " AND e.workspace_id = ?"
+            params.append(workspace_id)
+        sql += " GROUP BY e.user_id ORDER BY cost_usd DESC, requests DESC"
+        rows = [dict(r) for r in self._run(sql, params)]
+        for row in rows:
+            row["cost_usd"] = round(float(row["cost_usd"]), 6)
+        return rows
+
+    def usage_by_model(self, since: float, workspace_id: str | None = None) -> list[dict]:
+        sql = ("SELECT model, provider, COUNT(*) AS requests, "
+               "COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens, "
+               "COALESCE(SUM(cost_usd), 0) AS cost_usd FROM usage_events WHERE ts >= ?")
+        params: list = [since]
+        if workspace_id:
+            sql += " AND workspace_id = ?"
+            params.append(workspace_id)
+        sql += " GROUP BY model, provider ORDER BY cost_usd DESC"
+        rows = [dict(r) for r in self._run(sql, params)]
+        for row in rows:
+            row["cost_usd"] = round(float(row["cost_usd"]), 6)
+        return rows
+
+    def usage_by_day(self, since: float, workspace_id: str | None = None) -> list[dict]:
+        sql = ("SELECT date(ts, 'unixepoch') AS day, COUNT(*) AS requests, "
+               "COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens, "
+               "COALESCE(SUM(cost_usd), 0) AS cost_usd FROM usage_events WHERE ts >= ?")
+        params: list = [since]
+        if workspace_id:
+            sql += " AND workspace_id = ?"
+            params.append(workspace_id)
+        sql += " GROUP BY day ORDER BY day DESC"
+        rows = [dict(r) for r in self._run(sql, params)]
+        for row in rows:
+            row["cost_usd"] = round(float(row["cost_usd"]), 6)
+        return rows
+
+    def add_audit(self, user_id, actor, workspace_id, action, target: str = "", detail=None) -> None:
+        self._run("INSERT INTO audit_log (ts, user_id, actor, workspace_id, action, target, detail) "
+                  "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  (time.time(), user_id, actor, workspace_id, action, target or "",
+                   _dump(detail) if detail is not None else None))
+
+    def list_audit(self, limit: int = 100, offset: int = 0, workspace_id: str | None = None,
+                   action: str | None = None, search: str = "") -> list[dict]:
+        where, params = [], []
+        if workspace_id:
+            where.append("workspace_id = ?"); params.append(workspace_id)
+        if action:
+            where.append("action = ?"); params.append(action)
+        if search:
+            where.append("(actor LIKE ? OR target LIKE ? OR action LIKE ?)")
+            params += [f"%{search}%"] * 3
+        sql = "SELECT * FROM audit_log" + (" WHERE " + " AND ".join(where) if where else "")
+        sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
+        out = []
+        for row in self._run(sql, (*params, limit, offset)):
+            entry = dict(row)
+            entry["detail"] = _load(entry.get("detail"))
+            out.append(entry)
+        return out
+
+    def audit_actions(self) -> list[str]:
+        return [r["action"] for r in self._run("SELECT DISTINCT action FROM audit_log ORDER BY action")]
+
+    def add_rate_event(self, key: str, bucket: str, ts: float) -> None:
+        self._run("INSERT INTO rate_events (key, bucket, ts) VALUES (?, ?, ?)", (key, bucket, ts))
+
+    def count_rate_events(self, key: str, bucket: str, since: float) -> int:
+        return self._run("SELECT COUNT(*) AS n FROM rate_events WHERE key = ? AND bucket = ? AND ts > ?",
+                         (key, bucket, since))[0]["n"]
+
+    def oldest_rate_event(self, key: str, bucket: str, since: float) -> float | None:
+        row = self._run("SELECT MIN(ts) AS t FROM rate_events WHERE key = ? AND bucket = ? AND ts > ?",
+                        (key, bucket, since))[0]
+        return row["t"] if row and row["t"] is not None else None
+
+    def prune_rate_events(self, before: float) -> int:
+        return len(self._run("DELETE FROM rate_events WHERE ts < ? RETURNING id", (before,)))
+
+    def prune_old_data(self, trace_cutoff: float | None = None, audit_cutoff: float | None = None,
+                       usage_cutoff: float | None = None) -> dict:
+        """Delete data older than the cutoffs. Returns how many rows were removed."""
+        out = {"traces": 0, "feedback": 0, "audit": 0, "usage": 0}
+        if trace_cutoff is not None:
+            ids = [r["id"] for r in self._run("SELECT id FROM traces WHERE started_at < ?", (trace_cutoff,))]
+            if ids:
+                marks = ",".join("?" * len(ids))
+                fb = self._run(f"DELETE FROM feedback WHERE trace_id IN ({marks}) RETURNING id", ids)
+                tr = self._run("DELETE FROM traces WHERE started_at < ? RETURNING id", (trace_cutoff,))
+                out["feedback"], out["traces"] = len(fb), len(tr)
+                self._run("DELETE FROM spans WHERE trace_id NOT IN (SELECT id FROM traces)")
+        if audit_cutoff is not None:
+            out["audit"] = len(self._run("DELETE FROM audit_log WHERE ts < ? RETURNING id", (audit_cutoff,)))
+        if usage_cutoff is not None:
+            out["usage"] = len(self._run("DELETE FROM usage_events WHERE ts < ? RETURNING id", (usage_cutoff,)))
+        return out
 
     # ---------- dashboard ----------
     def stats(self) -> dict:

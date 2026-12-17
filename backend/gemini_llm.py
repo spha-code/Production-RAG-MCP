@@ -30,6 +30,18 @@ _session.headers.update({"Content-Type": "application/json"})
 if GEMINI_API_KEY:
     _session.headers.update({"x-goog-api-key": GEMINI_API_KEY})
 
+# Token usage of the latest LLM call (for cost/usage tracking). Filled from the
+# provider's usage metadata when available, estimated otherwise; cleared at the
+# start of every ask_llm/stream_llm call.
+last_usage: dict = {}
+
+
+def _capture_gemini_usage(data: dict) -> None:
+    usage = (data or {}).get("usageMetadata") or {}
+    if usage:
+        last_usage.update(input_tokens=int(usage.get("promptTokenCount") or 0),
+                          output_tokens=int(usage.get("candidatesTokenCount") or 0))
+
 # ============================================================
 # TOKEN UTILS
 # ============================================================
@@ -159,6 +171,7 @@ def call_gemini(
 
         if r.status_code == 200:
             data = r.json()
+            _capture_gemini_usage(data)
             parts = data["candidates"][0].get("content", {}).get("parts", [])
             text = "".join(p.get("text", "") for p in parts).strip()
             return text or "❌ Empty response from Gemini."
@@ -278,7 +291,13 @@ def call_local(system_prompt: str, question: str, max_tokens: int, rag: bool,
         })
         if r.status_code != 200:
             return f"❌ Local LLM error {r.status_code}: {r.text[:120]}"
-        return (r.json()["choices"][0]["message"].get("content") or "").strip() or "❌ Empty response from local LLM."
+        data = r.json()
+        answer = (data["choices"][0]["message"].get("content") or "").strip()
+        usage = data.get("usage") or {}
+        prompt_text = system_prompt + question + "".join(t["user"] + t["bot"] for t in history or [])
+        last_usage.update(input_tokens=int(usage.get("prompt_tokens") or est_tokens(prompt_text)),
+                          output_tokens=int(usage.get("completion_tokens") or est_tokens(answer)))
+        return answer or "❌ Empty response from local LLM."
     except Exception as e:
         return f"❌ Local LLM unreachable at {LOCAL_LLM_URL}: {str(e)[:100]}"
 
@@ -397,6 +416,7 @@ def ask_llm(
     provider = llm_provider()
     last_call.clear()
     last_call.update(provider=provider, system_prompt=system_prompt, history_turns=len(history or []))
+    last_usage.clear()
 
     if provider == "local":
         last_call["model"] = LOCAL_LLM_MODEL
@@ -450,6 +470,7 @@ def stream_gemini(system_prompt, question, model, max_tokens, rag, history=None)
             last_call["error"] = f"API error {r.status_code}: {r.text[:120]}"
             return
         for event in _sse_json(r.iter_lines()):
+            _capture_gemini_usage(event)
             for cand in event.get("candidates", [])[:1]:
                 for part in cand.get("content", {}).get("parts", []):
                     if part.get("text"):
@@ -461,6 +482,9 @@ def stream_local(system_prompt, question, max_tokens, rag, history=None):
     for turn in history or []:
         messages += [{"role": "user", "content": turn["user"]}, {"role": "assistant", "content": turn["bot"]}]
     messages.append({"role": "user", "content": question})
+    prompt_text = system_prompt + question + "".join(t["user"] + t["bot"] for t in history or [])
+    last_usage.update(input_tokens=est_tokens(prompt_text), output_tokens=0)
+    pieces = []
     with requests.post(f"{LOCAL_LLM_URL}/chat/completions", timeout=180, stream=True, json={
         "model": LOCAL_LLM_MODEL, "messages": messages, "max_tokens": max_tokens,
         "temperature": 0.2 if rag else 0.7, "stream": True,
@@ -470,9 +494,15 @@ def stream_local(system_prompt, question, max_tokens, rag, history=None):
             last_call["error"] = f"Local LLM error {r.status_code}: {r.text[:120]}"
             return
         for event in _sse_json(r.iter_lines()):
+            usage = event.get("usage")
+            if usage:
+                last_usage.update(input_tokens=int(usage.get("prompt_tokens") or last_usage.get("input_tokens", 0)),
+                                  output_tokens=int(usage.get("completion_tokens") or 0))
             piece = (event.get("choices") or [{}])[0].get("delta", {}).get("content")
             if piece:
+                pieces.append(piece)
                 yield piece
+    last_usage["output_tokens"] = max(last_usage.get("output_tokens", 0), est_tokens("".join(pieces)))
 
 
 def stream_llm(
@@ -490,6 +520,7 @@ def stream_llm(
     last_call.clear()
     last_call.update(provider=provider, system_prompt=system_prompt, history_turns=len(history or []),
                      streamed=True)
+    last_usage.clear()
     try:
         if provider == "local":
             last_call["model"] = LOCAL_LLM_MODEL

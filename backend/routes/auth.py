@@ -4,7 +4,7 @@ import os
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
-from backend import auth, security
+from backend import audit, auth, security
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -70,6 +70,8 @@ def register(req: RegisterRequest, request: Request, response: Response):
         store.create_workspace(f"{name}'s workspace", owner_id=user["id"])
     store.touch_login(user["id"])
     auth.start_session(store, response, user["id"])
+    audit.log(store, user, "auth.register", target=user["id"],
+              detail={"email": email, "platform_admin": first})
     return _profile(store, store.get_user(user["id"]))
 
 
@@ -79,15 +81,22 @@ def login(req: LoginRequest, request: Request, response: Response):
     email = (req.email or "").strip().lower()
     user = store.get_user_by_email(email)
     if not user or not auth.verify_password(req.password or "", user["password_hash"]):
+        audit.log(store, None, "auth.login_failed", target=email, actor_label="anonymous")
         raise HTTPException(401, "Wrong email or password")
     if user["disabled"]:
+        audit.log(store, None, "auth.login_failed", target=email, actor_label="anonymous",
+                  detail={"reason": "disabled"})
         raise HTTPException(403, "This account is disabled")
     store.touch_login(user["id"])
     auth.start_session(store, response, user["id"])
+    audit.log(store, user, "auth.login", target=user["id"])
     return _profile(store, user)
 
 
 @router.post("/logout")
 def logout(request: Request, response: Response):
+    user = auth.user_from_request(request)
     auth.end_session(request, response)
+    if user:
+        audit.log(request.app.state.store, user, "auth.logout", target=user["id"])
     return {"ok": True}

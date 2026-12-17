@@ -15,7 +15,7 @@ from pypdf import PdfReader
 from docx import Document
 import chardet
 
-from backend import auth, semantic_cache, security
+from backend import audit, auth, semantic_cache, security
 from backend.agents import agent_of_document
 from fastapi import Depends
 from fastapi.concurrency import run_in_threadpool
@@ -348,6 +348,10 @@ async def upload_document(
     # Trigger indexing in the background
     background_tasks.add_task(store_document_chunks, request.app, doc_id, result["chunks"], doc_meta,
                               result["chunk_metas"])
+    audit.log(request.app.state.store, actor, "doc.upload", target=doc_id,
+              detail={"filename": file.filename, "visibility": visibility,
+                      "chunks": result["total_chunks"]},
+              workspace_id=workspace_id)
 
     return {
         "status": "success",
@@ -414,8 +418,8 @@ def get_document_text(document_id: str, request: Request):
 @router.delete("/documents/{document_id}")
 def delete_document(document_id: str, request: Request):
     actor = auth.require_actor(request)
-    doc_info, _, _ = auth.document_access(request.app.state.store, actor, document_id,
-                                          documents_metadata, admin=True)
+    doc_info, ws_id, _ = auth.document_access(request.app.state.store, actor, document_id,
+                                              documents_metadata, admin=True)
     folder = Path(doc_info["original_path"]).parent
 
     if folder.exists():
@@ -427,6 +431,8 @@ def delete_document(document_id: str, request: Request):
     semantic_cache.forget_documents(request.app.state.cache, {document_id})
 
     del documents_metadata[document_id]
+    audit.log(request.app.state.store, actor, "doc.delete", target=document_id,
+              detail={"filename": doc_info.get("filename")}, workspace_id=ws_id)
     return {"status": "success", "message": "Document deleted from disk and index"}
 
 @router.get("/supported-types")

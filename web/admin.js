@@ -96,6 +96,12 @@ async function loadList() {
     } else if (tab === 'users') {
         list.appendChild(el('li', {}, 'Users & workspaces are managed on the right.'));
         await showUsers();
+    } else if (tab === 'usage') {
+        list.appendChild(el('li', {}, 'Usage & limits are shown on the right.'));
+        await showUsage();
+    } else if (tab === 'audit') {
+        list.appendChild(el('li', {}, 'Audit events are listed on the right.'));
+        await showAudit();
     } else {
         list.appendChild(el('li', {}, 'Documents are listed on the right.'));
         await showDocuments();
@@ -526,6 +532,142 @@ async function showUsers() {
         el('h3', {}, `Workspaces (${workspaces.length})`),
         el('div', { class: 'user-form' }, wsName, createWs),
         ...wsCards);
+}
+
+// ---------- usage, costs & limits (Phase 0 · PR 3) ----------
+async function showUsage() {
+    const [report, workspaces] = await Promise.all([
+        api('/admin/usage?days=14').then(r => r.json()),
+        api('/admin/workspaces').then(r => r.json()),
+    ]);
+    const money = (v) => `$${Number(v ?? 0).toFixed(4)}`;
+    const num = (v) => Number(v ?? 0).toLocaleString();
+    const today = report.totals_today || {};
+    const windowTotals = report.totals_window || {};
+    const defaults = report.defaults || {};
+
+    const cards = el('div', { class: 'stats compact' },
+        el('div', { class: 'stat' }, el('b', {}, num(today.requests)), el('span', {}, 'requests today')),
+        el('div', { class: 'stat' }, el('b', {}, num((today.input_tokens || 0) + (today.output_tokens || 0))),
+           el('span', {}, 'tokens today')),
+        el('div', { class: 'stat' }, el('b', {}, money(today.cost_usd)), el('span', {}, 'est. cost today')),
+        el('div', { class: 'stat' }, el('b', {}, num(windowTotals.requests)), el('span', {}, 'requests (14 days)')),
+        el('div', { class: 'stat' }, el('b', {}, money(windowTotals.cost_usd)), el('span', {}, 'est. cost (14 days)')));
+
+    const userTable = el('table', { class: 'docs' },
+        el('tr', {}, el('th', {}, 'User'), el('th', { class: 'num' }, 'Requests'), el('th', { class: 'num' }, 'Input tokens'),
+            el('th', { class: 'num' }, 'Output tokens'), el('th', { class: 'num' }, 'Est. cost')),
+        ...(report.by_user || []).map(u => el('tr', {},
+            el('td', {}, u.email), el('td', { class: 'num' }, num(u.requests)),
+            el('td', { class: 'num' }, num(u.input_tokens)), el('td', { class: 'num' }, num(u.output_tokens)),
+            el('td', { class: 'num' }, money(u.cost_usd)))));
+
+    const modelTable = el('table', { class: 'docs' },
+        el('tr', {}, el('th', {}, 'Model'), el('th', {}, 'Provider'), el('th', { class: 'num' }, 'Requests'),
+            el('th', { class: 'num' }, 'Tokens'), el('th', { class: 'num' }, 'Est. cost')),
+        ...(report.by_model || []).map(m => el('tr', {},
+            el('td', {}, m.model || '(none / cached)'), el('td', {}, m.provider || '-'),
+            el('td', { class: 'num' }, num(m.requests)),
+            el('td', { class: 'num' }, num((m.input_tokens || 0) + (m.output_tokens || 0))),
+            el('td', { class: 'num' }, money(m.cost_usd)))));
+
+    const dayTable = el('table', { class: 'docs' },
+        el('tr', {}, el('th', {}, 'Day (UTC)'), el('th', { class: 'num' }, 'Requests'),
+            el('th', { class: 'num' }, 'Tokens'), el('th', { class: 'num' }, 'Est. cost')),
+        ...(report.by_day || []).map(d => el('tr', {},
+            el('td', {}, d.day), el('td', { class: 'num' }, num(d.requests)),
+            el('td', { class: 'num' }, num(d.tokens)), el('td', { class: 'num' }, money(d.cost_usd)))));
+
+    // per-workspace daily limits: blank = env default, 0 = unlimited
+    const wsSelect = el('select', { class: 'eval-input' },
+        ...workspaces.map(w => el('option', { value: w.id }, w.name)));
+    const quotaInput = el('input', { type: 'number', min: '0', class: 'eval-input', placeholder: `default ${defaults.daily_request_quota}` });
+    const budgetInput = el('input', { type: 'number', min: '0', step: '0.01', class: 'eval-input', placeholder: `default ${defaults.daily_cost_budget_usd}` });
+    const fillLimits = () => {
+        const w = workspaces.find(x => x.id === wsSelect.value) || {};
+        quotaInput.value = w.daily_request_quota == null ? '' : w.daily_request_quota;
+        budgetInput.value = w.daily_cost_budget_usd == null ? '' : w.daily_cost_budget_usd;
+    };
+    wsSelect.addEventListener('change', fillLimits);
+    fillLimits();
+    const saveLimits = el('button', { onclick: async () => {
+        try {
+            const toNum = (v) => v === '' ? null : Number(v);
+            await postJson(`/admin/workspaces/${encodeURIComponent(wsSelect.value)}/limits`, 'PUT', {
+                daily_request_quota: toNum(quotaInput.value.trim()),
+                daily_cost_budget_usd: toNum(budgetInput.value.trim()),
+            });
+            showError(null);
+            await showUsage();
+        } catch (err) { showError(err); }
+    } }, 'Save limits');
+
+    fill($('detail'),
+        el('h2', {}, 'Usage, Cost & Limits'),
+        el('p', { class: 'hint' }, `Tokens come from the provider when reported (estimated for local models); cost is an estimate from the built-in price table. Env defaults: ${defaults.daily_request_quota} requests per user per day and $${defaults.daily_cost_budget_usd} per workspace per day, both resetting at 00:00 UTC. Set 0 for unlimited.`),
+        cards,
+        el('h3', {}, 'Today by user'),
+        (report.by_user || []).length ? userTable : el('p', { class: 'hint' }, 'No usage yet.'),
+        el('h3', {}, 'Last 14 days by model'),
+        (report.by_model || []).length ? modelTable : el('p', { class: 'hint' }, 'No usage yet.'),
+        el('h3', {}, 'Last 14 days by day'),
+        (report.by_day || []).length ? dayTable : el('p', { class: 'hint' }, 'No usage yet.'),
+        el('h3', {}, 'Workspace daily limits'),
+        el('p', { class: 'hint' }, 'Leave a field empty to use the env default; 0 means unlimited. The request quota applies per user, the cost budget per workspace.'),
+        el('div', { class: 'user-form' },
+            el('label', {}, 'Workspace ', wsSelect),
+            el('label', {}, 'Requests / user / day ', quotaInput),
+            el('label', {}, 'Cost budget $ / workspace / day ', budgetInput),
+            saveLimits));
+}
+
+// ---------- audit log (Phase 0 · PR 3) ----------
+let auditNotice = '';
+
+async function showAudit() {
+    const data = await (await api('/admin/audit?limit=200')).json();
+    const entries = data.entries || [];
+    const actionSel = el('select', { class: 'eval-input' }, el('option', { value: '' }, 'All actions'),
+        ...(data.actions || []).map(a => el('option', { value: a }, a)));
+    const searchInput = el('input', { type: 'search', class: 'eval-input', placeholder: 'Filter actor, action or target…' });
+    const tableWrap = el('div');
+    const render = () => {
+        const q = searchInput.value.trim().toLowerCase();
+        const rows = entries.filter(e => (!actionSel.value || e.action === actionSel.value) &&
+            (!q || `${e.actor || ''} ${e.action || ''} ${e.target || ''}`.toLowerCase().includes(q)));
+        fill(tableWrap, rows.length
+            ? el('table', { class: 'docs' },
+                el('tr', {}, el('th', {}, 'When'), el('th', {}, 'Actor'), el('th', {}, 'Workspace'),
+                    el('th', {}, 'Action'), el('th', {}, 'Target'), el('th', {}, 'Detail')),
+                ...rows.map(e => el('tr', {},
+                    el('td', {}, when(e.ts)),
+                    el('td', {}, e.actor || '-'),
+                    el('td', {}, e.workspace_id || '-'),
+                    el('td', {}, el('span', { class: 'pill' }, e.action)),
+                    el('td', {}, (e.target || '').slice(0, 28)),
+                    el('td', { class: 'audit-detail' }, e.detail ? JSON.stringify(e.detail).slice(0, 140) : ''))))
+            : el('p', { class: 'hint' }, 'No matching audit events.'));
+    };
+    actionSel.addEventListener('change', render);
+    searchInput.addEventListener('input', render);
+    render();
+
+    const pruneBtn = el('button', { onclick: async () => {
+        try {
+            const res = await postJson('/admin/retention/prune', 'POST');
+            auditNotice = `Retention cleanup removed ${res.traces} trace(s), ${res.feedback} feedback row(s), ` +
+                `${res.audit} audit row(s) and ${res.usage} usage row(s).`;
+            showError(null);
+            await showAudit();
+        } catch (err) { showError(err); }
+    } }, 'Run retention cleanup now');
+
+    fill($('detail'),
+        el('h2', {}, 'Audit Log'),
+        el('p', { class: 'hint' }, 'Who did what, where and when: sign-ins, document uploads/deletes, chat questions, admin and workspace changes. Trace retention is TRACE_RETENTION_DAYS (default 30), audit/usage retention is AUDIT_RETENTION_DAYS (default 365); pruning also runs at startup.'),
+        auditNotice ? el('p', { class: 'hint' }, auditNotice) : null,
+        el('div', { class: 'toolbar' }, actionSel, searchInput, pruneBtn),
+        tableWrap);
 }
 
 // ---------- routing ----------
