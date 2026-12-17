@@ -112,4 +112,4 @@ SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
 }
-NO_STORE_PREFIXES = ("/admin", "/sessions", "/upload/documents")
+NO_STORE_PREFIXES = ("/admin", "/sessions", "/shared", "/upload/documents")

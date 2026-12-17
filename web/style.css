@@ -797,3 +797,41 @@ body.logged-out .doc-management { display: none; }
 /* the hidden attribute must win over .btn display rules */
 [hidden] { display: none !important; }
 
+
+/* ---------- chat UX: history, message actions, citation preview, stop ---------- */
+.history-panel {
+    border: 1px solid #e2e8f0; border-radius: 12px; background: #f8fafc;
+    padding: 10px 12px; margin-bottom: 14px;
+}
+.history-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.history-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.history-item {
+    display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px;
+    background: #fff; border: 1px solid #e2e8f0; cursor: pointer;
+}
+.history-item:hover { border-color: #a5b4fc; }
+.history-item.active { border-color: #667eea; background: #eef2ff; }
+.history-item .h-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 0.9rem; }
+.history-item .h-meta { color: #64748b; font-size: 0.75rem; white-space: nowrap; }
+.history-del { border: 0; background: transparent; color: #94a3b8; cursor: pointer; font-size: 0.9rem; padding: 2px 4px; border-radius: 6px; }
+.history-del:hover { color: #b91c1c; background: #fee2e2; }
+.history-empty { color: #64748b; font-size: 0.85rem; padding: 6px 2px; }
+.msg-actions { display: flex; gap: 6px; margin-top: 6px; }
+.msg-actions button {
+    border: 1px solid #d0d7de; background: #f6f8fa; border-radius: 6px;
+    padding: 2px 8px; font-size: 0.78rem; cursor: pointer; color: #334155;
+}
+.msg-actions button:hover { background: #eef2ff; border-color: #a5b4fc; }
+.msg-edit textarea { width: 100%; min-height: 60px; font: inherit; padding: 8px; border: 1px solid #c7d2fe; border-radius: 8px; }
+.msg-edit { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+.msg-edit .btn { align-self: flex-start; padding: 6px 12px; font-size: 0.85rem; }
+.source-chip { cursor: pointer; }
+.citation { cursor: pointer; }
+.cite-actions { display: flex; gap: 8px; flex-wrap: wrap; padding: 0 20px 10px; }
+.cite-actions .btn { padding: 6px 12px; font-size: 0.85rem; text-decoration: none; display: inline-block; }
+.system-note { font-style: italic; color: #64748b; }
+
+/* ---------- read-only shared conversation page ---------- */
+.shared-page .chat-messages { max-height: none; }
+.shared-back { text-align: center; margin-top: 16px; color: #fff; font-size: 0.9rem; }
+.shared-back a { color: #fff; font-weight: 600; }

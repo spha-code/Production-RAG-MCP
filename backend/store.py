@@ -90,6 +90,12 @@ CREATE TABLE IF NOT EXISTS rate_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     key TEXT, bucket TEXT, ts REAL
 );
+CREATE TABLE IF NOT EXISTS session_shares (
+    token TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    created_by TEXT,
+    created_at REAL
+);
 CREATE TABLE IF NOT EXISTS ingest_jobs (
     id TEXT PRIMARY KEY,
     document_id TEXT NOT NULL,
@@ -220,29 +226,86 @@ class Store:
                   (time.time(), agent, session_id))
 
     def list_sessions(self, limit: int = 100, offset: int = 0, search: str = "",
-                      workspace_id: str | None = None) -> list[dict]:
+                      workspace_id: str | None = None, user_id: str | None = None) -> list[dict]:
         sql = """SELECT s.*, COUNT(m.id) AS messages
                  FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
                  WHERE """
         params: list = []
+        filters = ["(s.title LIKE ? OR s.id LIKE ?)"]
+        params += [f"%{search}%", f"{search}%"]
         if workspace_id:
-            sql += "s.workspace_id = ? AND (s.title LIKE ? OR s.id LIKE ?) "
-            params += [workspace_id, f"%{search}%", f"{search}%"]
-        else:
-            sql += "(s.title LIKE ? OR s.id LIKE ?) "
-            params += [f"%{search}%", f"{search}%"]
-        sql += "GROUP BY s.id ORDER BY s.updated_at DESC LIMIT ? OFFSET ?"
+            filters.append("s.workspace_id = ?")
+            params.append(workspace_id)
+        if user_id:
+            filters.append("s.user_id = ?")
+            params.append(user_id)
+        sql += " AND ".join(filters)
+        sql += " GROUP BY s.id ORDER BY s.updated_at DESC LIMIT ? OFFSET ?"
         params += [limit, offset]
         return [dict(r) for r in self._run(sql, params)]
+
+    def rename_session(self, session_id: str, title: str) -> bool:
+        rows = self._run("UPDATE sessions SET title = ?, updated_at = ? WHERE id = ? RETURNING id",
+                         (title[:80], time.time(), session_id))
+        return bool(rows)
+
+    def delete_last_exchange(self, session_id: str) -> int:
+        """Delete the newest assistant message and the user message before it
+        (used by regenerate/edit: the next answer replaces the last exchange)."""
+        rows = self._run("SELECT id, role FROM messages WHERE session_id = ? ORDER BY id DESC",
+                         (session_id,))
+        for index, row in enumerate(rows):
+            if row["role"] != "assistant":
+                continue
+            ids = [row["id"]]
+            if index + 1 < len(rows) and rows[index + 1]["role"] == "user":
+                ids.append(rows[index + 1]["id"])
+            marks = ",".join("?" * len(ids))
+            self._run(f"DELETE FROM messages WHERE id IN ({marks})", ids)
+            return len(ids)
+        return 0
+
+    # ---------- read-only share links ----------
+    def get_session_share(self, session_id: str) -> dict | None:
+        rows = self._run("SELECT * FROM session_shares WHERE session_id = ? ORDER BY created_at LIMIT 1",
+                         (session_id,))
+        return dict(rows[0]) if rows else None
+
+    def create_session_share(self, token: str, session_id: str, created_by: str | None) -> dict:
+        self._run("INSERT OR REPLACE INTO session_shares (token, session_id, created_by, created_at) "
+                  "VALUES (?, ?, ?, ?)", (token, session_id, created_by, time.time()))
+        return self.get_session_share(session_id)
+
+    def delete_session_share(self, session_id: str) -> bool:
+        rows = self._run("DELETE FROM session_shares WHERE session_id = ? RETURNING token", (session_id,))
+        return bool(rows)
+
+    def get_shared_session(self, token: str) -> dict | None:
+        rows = self._run("SELECT session_id FROM session_shares WHERE token = ?", (token,))
+        return self.get_session(rows[0]["session_id"]) if rows else None
 
     def get_session(self, session_id: str) -> dict | None:
         rows = self._run("SELECT * FROM sessions WHERE id = ?", (session_id,))
         if not rows:
             return None
         session = dict(rows[0])
-        session["messages"] = [dict(r) for r in self._run(
+        messages = [dict(r) for r in self._run(
             "SELECT role, content, trace_id, created_at FROM messages WHERE session_id = ? ORDER BY id",
             (session_id,))]
+        # Assistant messages replay the answer metadata (mode, sources, agent,
+        # cached, stopped) from their trace so the chat UI can re-render a
+        # reloaded conversation exactly like a live one.
+        for message in messages:
+            if message["role"] != "assistant":
+                continue
+            trace = self.get_trace(message["trace_id"]) if message.get("trace_id") else None
+            out = (trace or {}).get("output") or {}
+            message["mode"] = out.get("mode") or "general"
+            message["agent"] = out.get("agent") or "general"
+            message["cached"] = bool(out.get("cached"))
+            message["stopped"] = bool(out.get("stopped"))
+            message["sources"] = out.get("sources") or []
+        session["messages"] = messages
         return session
 
     def delete_session(self, session_id: str) -> bool:
