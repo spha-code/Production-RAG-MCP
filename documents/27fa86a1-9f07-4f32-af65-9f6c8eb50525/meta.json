@@ -10,5 +10,8 @@
   "custom_metadata": {},
   "chunker_version": 3,
   "title": "This is a test document about Paracetamol dosage. It should be chunked correctly.",
-  "preview": "This is a test document about Paracetamol dosage. It should be chunked correctly."
+  "preview": "This is a test document about Paracetamol dosage. It should be chunked correctly.",
+  "workspace_id": "default",
+  "visibility": "workspace",
+  "uploaded_by": null
 }
