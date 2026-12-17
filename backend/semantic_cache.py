@@ -23,11 +23,16 @@ def open_cache(chroma_client):
     )
 
 
-def lookup(cache, embedding: list[list[float]]) -> dict | None:
-    """Return the saved answer (plus its mode and sources), or None."""
+def lookup(cache, embedding: list[list[float]], workspace_id: str = "default") -> dict | None:
+    """Return the saved answer (plus its mode and sources), or None.
+
+    Answers are scoped per workspace: a cache entry can only be replayed for
+    questions asked in the workspace that produced it.
+    """
     if cache.count() == 0:
         return None
-    hit = cache.query(query_embeddings=embedding, n_results=1)
+    hit = cache.query(query_embeddings=embedding, n_results=1,
+                      where={"workspace_id": workspace_id})
     if not hit["ids"][0]:
         return None
     distance = hit["distances"][0][0]
@@ -54,13 +59,15 @@ def save(
     doc_ids=(),
     mode: str = "general",
     sources=None,
+    workspace_id: str = "default",
 ) -> None:
     """Store a question and its answer, remembering which documents it used.
 
     Errors are never cached. `doc_ids` lets an edit or delete discard only the
     answers that actually relied on a document, instead of the whole cache.
     `mode` and `sources` are replayed on a cache hit so the UI can still show
-    where the answer came from.
+    where the answer came from. `workspace_id` isolates answers between
+    workspaces.
     """
     if not answer or answer.startswith("❌") or "not configured" in answer:
         return
@@ -75,8 +82,23 @@ def save(
             "doc_ids": doc_id_list,
             "mode": mode,
             "sources": json.dumps(sources or [], ensure_ascii=False),
+            "workspace_id": workspace_id,
         }],
     )
+
+
+def forget_unscoped(cache) -> int:
+    """Drop cached answers saved before workspace scoping (no workspace_id):
+    they cannot be attributed to a workspace, so they must never be replayed."""
+    if cache.count() == 0:
+        return 0
+    entries = cache.get(include=["metadatas"])
+    stale = [entry_id for entry_id, meta in zip(entries["ids"], entries["metadatas"])
+             if not (meta or {}).get("workspace_id")]
+    if stale:
+        cache.delete(ids=stale)
+        print(f"🧹 Forgot {len(stale)} cached answer(s) without a workspace")
+    return len(stale)
 
 
 def forget_documents(cache, doc_ids) -> int:

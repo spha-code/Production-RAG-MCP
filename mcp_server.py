@@ -15,6 +15,13 @@ API_URL = os.getenv("RAG_API_URL", "http://127.0.0.1:8000").rstrip("/")
 REQUEST_TIMEOUT = float(os.getenv("RAG_API_TIMEOUT", "30"))
 MAX_TOP_K = 20
 
+
+def _headers() -> dict:
+    """Machine auth for the backend: the backend now scopes /search and document
+    reads to a workspace. Send ADMIN_API_KEY (default workspace) or RAG_API_KEY."""
+    key = os.getenv("RAG_API_KEY") or os.getenv("ADMIN_API_KEY")
+    return {"X-Admin-Key": key} if key else {}
+
 # --- MCP Server ---
 mcp = MCPServer("production-rag-mcp")
 
@@ -36,6 +43,7 @@ def search_documents(query: str, top_k: int = 5) -> str:
         response = requests.post(
             f"{API_URL}/search",
             json={"query": query.strip(), "k": top_k},
+            headers=_headers(),
             timeout=REQUEST_TIMEOUT,
         )
     except requests.RequestException as exc:
@@ -72,6 +80,7 @@ def get_document(doc_id: str) -> str:
     try:
         response = requests.get(
             f"{API_URL}/upload/documents/{doc_id}/text",
+            headers=_headers(),
             timeout=REQUEST_TIMEOUT,
         )
     except requests.RequestException as exc:

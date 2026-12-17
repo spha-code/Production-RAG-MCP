@@ -19,6 +19,7 @@ from pathlib import Path
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, title TEXT, agent TEXT,
+    user_id TEXT, workspace_id TEXT NOT NULL DEFAULT 'default',
     created_at REAL, updated_at REAL
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -28,7 +29,8 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE TABLE IF NOT EXISTS traces (
     id TEXT PRIMARY KEY, session_id TEXT, name TEXT, input TEXT, output TEXT,
-    status TEXT, error TEXT, started_at REAL, duration_ms REAL, meta TEXT
+    status TEXT, error TEXT, started_at REAL, duration_ms REAL, meta TEXT,
+    user_id TEXT, workspace_id TEXT NOT NULL DEFAULT 'default'
 );
 CREATE TABLE IF NOT EXISTS spans (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -95,6 +97,18 @@ class Store:
             self._db.execute("PRAGMA foreign_keys = ON")
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.executescript(SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Additive migrations for databases created by older versions."""
+        for table in ("sessions", "traces"):
+            cols = {row["name"] for row in self._db.execute(f"PRAGMA table_info({table})")}
+            if "user_id" not in cols:
+                self._db.execute(f"ALTER TABLE {table} ADD COLUMN user_id TEXT")
+            if "workspace_id" not in cols:
+                self._db.execute(
+                    f"ALTER TABLE {table} ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'default'")
+        self._db.commit()
 
     def _run(self, sql: str, params=()) -> list[sqlite3.Row]:
         with self._lock:
@@ -108,25 +122,39 @@ class Store:
             self._db.close()
 
     # ---------- sessions ----------
-    def ensure_session(self, session_id: str | None, title: str = "", agent: str = "") -> str:
+    def ensure_session(self, session_id: str | None, title: str = "", agent: str = "",
+                       user_id: str | None = None, workspace_id: str = "default") -> str:
         session_id = session_id or uuid.uuid4().hex
         now = time.time()
-        self._run("INSERT OR IGNORE INTO sessions (id, title, agent, created_at, updated_at) "
-                  "VALUES (?, ?, ?, ?, ?)", (session_id, title[:80], agent, now, now))
+        self._run("INSERT OR IGNORE INTO sessions (id, title, agent, user_id, workspace_id, "
+                  "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  (session_id, title[:80], agent, user_id, workspace_id, now, now))
         return session_id
+
+    def get_session_owner(self, session_id: str) -> dict | None:
+        """Ownership of a session (who created it, which workspace), or None."""
+        rows = self._run("SELECT id, user_id, workspace_id FROM sessions WHERE id = ?", (session_id,))
+        return dict(rows[0]) if rows else None
 
     def touch_session(self, session_id: str, agent: str = ""):
         self._run("UPDATE sessions SET updated_at = ?, agent = COALESCE(NULLIF(?, ''), agent) WHERE id = ?",
                   (time.time(), agent, session_id))
 
-    def list_sessions(self, limit: int = 100, offset: int = 0, search: str = "") -> list[dict]:
-        rows = self._run("""
-            SELECT s.*, COUNT(m.id) AS messages
-            FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
-            WHERE s.title LIKE ? OR s.id LIKE ?
-            GROUP BY s.id ORDER BY s.updated_at DESC LIMIT ? OFFSET ?""",
-            (f"%{search}%", f"{search}%", limit, offset))
-        return [dict(r) for r in rows]
+    def list_sessions(self, limit: int = 100, offset: int = 0, search: str = "",
+                      workspace_id: str | None = None) -> list[dict]:
+        sql = """SELECT s.*, COUNT(m.id) AS messages
+                 FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
+                 WHERE """
+        params: list = []
+        if workspace_id:
+            sql += "s.workspace_id = ? AND (s.title LIKE ? OR s.id LIKE ?) "
+            params += [workspace_id, f"%{search}%", f"{search}%"]
+        else:
+            sql += "(s.title LIKE ? OR s.id LIKE ?) "
+            params += [f"%{search}%", f"{search}%"]
+        sql += "GROUP BY s.id ORDER BY s.updated_at DESC LIMIT ? OFFSET ?"
+        params += [limit, offset]
+        return [dict(r) for r in self._run(sql, params)]
 
     def get_session(self, session_id: str) -> dict | None:
         rows = self._run("SELECT * FROM sessions WHERE id = ?", (session_id,))
@@ -171,13 +199,16 @@ class Store:
         return pairs[::-1]
 
     # ---------- traces ----------
-    def save_trace(self, trace: dict, spans: list[dict]):
+    def save_trace(self, trace: dict, spans: list[dict],
+                   workspace_id: str = "default", user_id: str | None = None):
         self._run("""INSERT OR REPLACE INTO traces
-            (id, session_id, name, input, output, status, error, started_at, duration_ms, meta)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (id, session_id, name, input, output, status, error, started_at, duration_ms, meta,
+             user_id, workspace_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (trace["id"], trace.get("session_id"), trace["name"], _dump(trace.get("input")),
              _dump(trace.get("output")), trace["status"], trace.get("error"),
-             trace["started_at"], trace["duration_ms"], _dump(trace.get("meta"))))
+             trace["started_at"], trace["duration_ms"], _dump(trace.get("meta")),
+             user_id, workspace_id))
         ids = {}
         for s in spans:                     # parents always come before children
             rows = self._run("""INSERT INTO spans
@@ -188,14 +219,17 @@ class Store:
             ids[s["key"]] = rows[0]["id"]
 
     def list_traces(self, limit: int = 100, offset: int = 0, session_id: str | None = None,
-                    status: str | None = None) -> list[dict]:
+                    status: str | None = None, workspace_id: str | None = None) -> list[dict]:
         where, params = [], []
         if session_id:
             where.append("t.session_id = ?"); params.append(session_id)
         if status:
             where.append("t.status = ?"); params.append(status)
+        if workspace_id:
+            where.append("t.workspace_id = ?"); params.append(workspace_id)
         sql = ("SELECT t.id, t.session_id, t.name, t.input, t.output, t.status, t.started_at, t.duration_ms, "
-               "t.meta, (SELECT rating FROM feedback f WHERE f.trace_id = t.id ORDER BY f.id DESC LIMIT 1) AS rating "
+               "t.meta, t.user_id, t.workspace_id, "
+               "(SELECT rating FROM feedback f WHERE f.trace_id = t.id ORDER BY f.id DESC LIMIT 1) AS rating "
                "FROM traces t" + (" WHERE " + " AND ".join(where) if where else "") +
                " ORDER BY t.started_at DESC LIMIT ? OFFSET ?")
         out = []

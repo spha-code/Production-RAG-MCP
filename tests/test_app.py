@@ -4,6 +4,8 @@ import io
 import json
 from fastapi.testclient import TestClient
 
+from helpers import sign_in
+
 from backend import reranker
 from backend.app import app
 from backend.routes.upload import documents_metadata
@@ -208,11 +210,13 @@ def test_restart_keeps_cache_when_documents_unchanged(tmp_path, monkeypatch, moc
     documents_metadata.clear()
 
     with TestClient(app) as first:
+        sign_in(first)
         first.post("/chat", json={"query": "What is the capital of France?"})
     assert mock_llm.call_count == 1
 
     mock_llm.reset_mock()
     with TestClient(app) as second:
+        sign_in(second)
         response = second.post("/chat", json={"query": "What's France's capital city?"})
 
     assert response.json()["answer"] == "Mocked Gemini Response"
@@ -225,6 +229,7 @@ def test_restart_keeps_cache_when_a_document_was_added(tmp_path, monkeypatch, mo
     documents_metadata.clear()
 
     with TestClient(app) as first:
+        sign_in(first)
         first.post("/chat", json={"query": "What is the capital of France?"})
     assert mock_llm.call_count == 1
 
@@ -234,6 +239,7 @@ def test_restart_keeps_cache_when_a_document_was_added(tmp_path, monkeypatch, mo
 
     mock_llm.reset_mock()
     with TestClient(app) as second:
+        sign_in(second)
         response = second.post("/chat", json={"query": "What's France's capital city?"})
 
     assert response.json()["answer"] == "Mocked Gemini Response"
@@ -246,6 +252,8 @@ def test_restart_forgets_only_answers_that_used_the_changed_document(tmp_path, m
     documents_metadata.clear()
 
     with TestClient(app) as first:
+        sign_in(first)
+
         def upload(name, text):
             return first.post(
                 "/upload/",
@@ -268,6 +276,7 @@ def test_restart_forgets_only_answers_that_used_the_changed_document(tmp_path, m
     mock_llm.reset_mock()
     mock_llm.return_value = "Updated ibuprofen answer"
     with TestClient(app) as second:
+        sign_in(second)
         ibuprofen = second.post("/chat", json={"query": "What is the ibuprofen dose?", "k": 1})
         paracetamol = second.post("/chat", json={"query": "What is the paracetamol dose?", "k": 1})
 
@@ -474,6 +483,7 @@ def test_restart_reindex_keeps_the_real_filename(tmp_path, monkeypatch, mock_llm
     monkeypatch.chdir(tmp_path)
     documents_metadata.clear()
     with TestClient(app) as first:
+        sign_in(first)
         _upload_text(first, "label.txt", "Atorvastatin dose is 10 to 80 mg once daily.")
 
     # Simulate an index built by an older chunker: forces a re-index on startup.
@@ -483,6 +493,7 @@ def test_restart_reindex_keeps_the_real_filename(tmp_path, monkeypatch, mock_llm
     meta_file.write_text(json.dumps(meta))
 
     with TestClient(app) as second:
+        sign_in(second)
         hits = second.post("/search", json={"query": "atorvastatin dose", "k": 1}).json()
     assert hits[0]["file"] == "label.txt"
     assert json.loads(meta_file.read_text())["chunker_version"] >= 2

@@ -765,3 +765,35 @@ body {
 .feedback-btn.chosen { opacity: 1; border-color: #2563eb; }
 .trace-link { font-size: 12px; color: #6b7280; margin-left: 4px; }
 .message.streaming .message-content { white-space: pre-wrap; }
+
+/* ---------- accounts & workspaces (Phase 0) ---------- */
+body.logged-out .main-content,
+body.logged-out .doc-management { display: none; }
+.account-bar[hidden], .auth-gate[hidden] { display: none !important; }
+.account-bar {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    background: rgba(255, 255, 255, 0.95); border-radius: 12px; padding: 10px 16px;
+    margin-bottom: 20px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08); font-size: 0.9rem;
+}
+.account-bar .account-label { color: #555; }
+.account-bar .agent-select { max-width: 280px; }
+.auth-gate {
+    background: rgba(255, 255, 255, 0.95); border-radius: 16px; padding: 28px 30px;
+    margin-bottom: 24px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.1);
+}
+.auth-gate-head { margin-bottom: 14px; }
+.auth-gate-sub { color: #666; margin-top: 4px; }
+.auth-form { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.auth-input {
+    padding: 10px 14px; border: 1px solid #d0d7de; border-radius: 8px;
+    font-size: 0.95rem; min-width: 190px; font-family: inherit;
+}
+.auth-error {
+    margin-bottom: 12px; padding: 8px 12px; border-radius: 8px;
+    background: #ffebe9; border: 1px solid #ff8182; color: #a40e26; font-size: 0.9rem;
+}
+.upload-visibility { display: flex; gap: 8px; align-items: center; font-size: 0.85rem; color: #555; margin: 10px 0; }
+
+/* the hidden attribute must win over .btn display rules */
+[hidden] { display: none !important; }
+

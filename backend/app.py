@@ -19,7 +19,7 @@ from backend.gemini_llm import (ask_llm, build_prompt, is_fallback_answer, is_ll
 import queue
 import threading
 from fastapi.responses import StreamingResponse
-from backend import reranker, semantic_cache, web_search
+from backend import auth, reranker, semantic_cache, web_search
 from backend.agents import GENERAL, documents_of, load_agents, route
 from backend.store import Store
 from backend.tracing import NoTrace, Trace
@@ -80,8 +80,8 @@ def is_library_question(question: str) -> bool:
     return any(re.search(p, q) for p in LIBRARY_PATTERNS)
 
 
-def library_answer() -> str:
-    docs = list(documents_metadata.values())
+def library_answer(visible: dict | None = None) -> str:
+    docs = list((documents_metadata if visible is None else visible).values())
     if not docs:
         return "No documents are uploaded yet. Upload a file to ask questions about it."
     lines = [f"• {d.get('filename', '?')} ({d.get('total_chunks', '?')} chunks)" for d in docs]
@@ -107,10 +107,10 @@ def is_overview_question(question: str) -> bool:
     return any(re.search(p, q) for p in OVERVIEW_PATTERNS)
 
 
-def overview_answer(agents: dict) -> str:
+def overview_answer(agents: dict, visible: dict | None = None) -> str:
     """Describe what this assistant covers: specialist topics, documents, examples."""
     specialists = [a for a in agents.values() if a.id != GENERAL]
-    docs = list(documents_metadata.values())
+    docs = list((documents_metadata if visible is None else visible).values())
     parts = []
     if specialists:
         lines = []
@@ -150,6 +150,7 @@ class ChatRequest(BaseModel):
     thread_id: str = "default"     # older name for session_id, still accepted
     agent: str | None = None       # force a specialist agent; empty = let the router pick
     use_cache: bool = True         # False: skip the semantic cache (e.g. evaluation runs)
+    workspace_id: str | None = None  # workspace to ask in; default = the user's first workspace
 
 class Source(BaseModel):
     n: int | None = None           # citation number used in the answer, e.g. [1]
@@ -177,6 +178,7 @@ class SearchRequest(BaseModel):
     query: str
     k: int = 5
     agent: str | None = None       # search only this agent's documents
+    workspace_id: str | None = None
 
 class SearchHit(BaseModel):
     doc_id: str
@@ -396,6 +398,14 @@ async def lifespan(app: FastAPI):
                     "file_type": file_type,
                     "original_path": str(original_file),
                 }
+                # Documents from older versions belong to the default workspace
+                # and are visible to its members.
+                meta_changed = False
+                for key, default in (("workspace_id", "default"), ("visibility", "workspace"),
+                                     ("uploaded_by", None)):
+                    if key not in meta:
+                        meta[key] = default
+                        meta_changed = True
                 # The stored file is "original.pdf"; chunks must carry the real name.
                 filename = meta.get("filename") or original_file.name
                 result = process_document_sync(
@@ -410,6 +420,8 @@ async def lifespan(app: FastAPI):
                 same_text = meta.get("text_hash") == result["text_hash"]
                 same_chunker = meta.get("chunker_version") == CHUNKER_VERSION
                 if same_text and same_chunker and stored["ids"]:
+                    if meta_changed and meta_file.exists():
+                        meta_file.write_text(json.dumps(meta, indent=2))
                     documents_metadata[doc_folder.name] = meta
                     continue
 
@@ -436,6 +448,9 @@ async def lifespan(app: FastAPI):
                 meta["preview"] = result["preview"]
                 meta["section"] = result["section"]
                 meta["page_count"] = result["page_count"]
+                meta["workspace_id"] = meta.get("workspace_id") or "default"
+                meta["visibility"] = meta.get("visibility") or "workspace"
+                meta["uploaded_by"] = meta.get("uploaded_by")
                 meta_file.write_text(json.dumps(meta, indent=2))
                 documents_metadata[doc_folder.name] = meta
                 if content_changed:
@@ -477,6 +492,9 @@ async def lifespan(app: FastAPI):
     # documents") must never be replayed: the current prompt answers those
     # questions instead of refusing.
     semantic_cache.forget_stale(app.state.cache, is_fallback_answer)
+    # Cache entries saved before workspaces existed have no workspace_id: they
+    # must not be replayed for any workspace.
+    semantic_cache.forget_unscoped(app.state.cache)
     if changed_ids:
         semantic_cache.forget_documents(app.state.cache, changed_ids)
     else:
@@ -487,6 +505,13 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         app.state.store.close()
+        # Chroma's persistent client keeps SQLite/HNSW file handles and caches
+        # the system process-wide; release them on shutdown (also lets repeated
+        # app starts in one process, e.g. tests, stay below OS handle limits).
+        try:
+            app.state.chroma.clear_system_cache()
+        except Exception:
+            pass
         app.state.instance_lock.release()
 
 # ---------- create FastAPI instance ----------
@@ -537,13 +562,13 @@ app.include_router(auth_router)
 # ---------- ENDPOINTS ----------
 
 @app.post("/chat", response_model=ChatResponse, dependencies=[Depends(security.limit_chat)])
-def chat(req: ChatRequest):
+def chat(req: ChatRequest, request: Request):
     """Answer a question. Every step is recorded as a trace (see /admin).
 
     A plain def on purpose: FastAPI runs it in a worker thread, so a slow LLM
     call does not freeze the server for everyone else (an async def would)."""
-    validate_chat(req)
-    return run_chat(req)
+    actor, workspace_id, role, requested_session = prepare_chat(req, request)
+    return run_chat(req, actor, workspace_id, role, requested_session)
 
 
 def validate_chat(req: ChatRequest) -> None:
@@ -552,20 +577,45 @@ def validate_chat(req: ChatRequest) -> None:
         raise HTTPException(status_code=400, detail=f"Unknown agent '{req.agent}'. See GET /agents.")
 
 
+def prepare_chat(req: ChatRequest, request: Request):
+    """Authenticate, resolve the workspace and validate session ownership.
+
+    Runs before any answer work (and before a stream starts), so 401/403/404
+    are real HTTP errors instead of a broken stream.
+    """
+    validate_chat(req)
+    actor = auth.require_actor(request)
+    store = app.state.store
+    workspace_id, role = auth.resolve_workspace(store, actor, req.workspace_id)
+    legacy = req.thread_id if req.thread_id and req.thread_id != "default" else None
+    requested = req.session_id or legacy
+    if requested:
+        existing = store.get_session_owner(requested)
+        if existing:
+            owned = (existing.get("user_id") == actor.get("id")
+                     and existing.get("workspace_id") == workspace_id)
+            legacy_default = (actor.get("is_platform_admin") and existing.get("user_id") is None
+                              and existing.get("workspace_id") == workspace_id == "default")
+            if not (owned or legacy_default):
+                raise HTTPException(404, "Session not found")
+    return actor, workspace_id, role, requested
+
+
 @app.post("/chat/stream", dependencies=[Depends(security.limit_chat)])
-def chat_stream(req: ChatRequest):
+def chat_stream(req: ChatRequest, request: Request):
     """Same as /chat, but the answer arrives as Server-Sent Events while the model writes it:
 
         event: token   data: "a piece of text"        (repeated)
         event: done    data: {full ChatResponse}      (sources, agent, trace_id, ...)
 
     Cached and library answers arrive in one `done` event without tokens."""
-    validate_chat(req)
+    actor, workspace_id, role, requested_session = prepare_chat(req, request)
     events: queue.Queue = queue.Queue()
 
     def work():
         try:
-            resp = run_chat(req, on_token=lambda piece: events.put(("token", piece)))
+            resp = run_chat(req, actor, workspace_id, role, requested_session,
+                            on_token=lambda piece: events.put(("token", piece)))
             events.put(("done", resp.model_dump()))
         finally:
             events.put(None)
@@ -582,18 +632,19 @@ def chat_stream(req: ChatRequest):
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
-def run_chat(req: ChatRequest, on_token=None) -> ChatResponse:
+def run_chat(req: ChatRequest, actor: dict, workspace_id: str, role: str,
+             requested_session: str | None = None, on_token=None) -> ChatResponse:
     """The traced chat pipeline; saves messages and the trace. on_token streams the answer."""
     store = app.state.store
-    legacy = req.thread_id if req.thread_id and req.thread_id != "default" else None
-    session_id = store.ensure_session(req.session_id or legacy, title=req.query.strip())
+    session_id = store.ensure_session(requested_session, title=req.query.strip(),
+                                      user_id=actor.get("id"), workspace_id=workspace_id)
     trace = Trace("chat", session_id, input={"query": req.query, "k": req.k, "agent": req.agent,
-                                             "use_cache": req.use_cache})
+                                             "use_cache": req.use_cache, "workspace_id": workspace_id})
     trace.meta = {"llm_provider": llm_provider(), "rerank": rerank_enabled(),
                   "hybrid": rerank_enabled() and hybrid_enabled(),
-                  "web_search": web_search_enabled()}
+                  "web_search": web_search_enabled(), "workspace_id": workspace_id}
     try:
-        resp = answer_question(req, session_id, trace, on_token)
+        resp = answer_question(req, session_id, trace, actor, workspace_id, role, on_token)
         trace.finish(output={"answer": resp.answer, "mode": resp.mode, "agent": resp.agent,
                              "cached": resp.cached, "sources": [s.model_dump(exclude={"chunk"}) for s in resp.sources]})
     except Exception as e:
@@ -606,31 +657,36 @@ def run_chat(req: ChatRequest, on_token=None) -> ChatResponse:
     store.add_message(session_id, "user", req.query.strip())
     store.add_message(session_id, "assistant", resp.answer, trace.id)
     store.touch_session(session_id, resp.agent)
-    store.save_trace(*trace.export())
+    store.save_trace(*trace.export(), workspace_id=workspace_id, user_id=actor.get("id"))
     return resp
 
 
-def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=None) -> ChatResponse:
+def answer_question(req: ChatRequest, session_id: str, trace: Trace,
+                    actor: dict, workspace_id: str, role: str, on_token=None) -> ChatResponse:
     store, agents = app.state.store, app.state.agents
 
     with trace.span("load_history") as s:
         history = store.history(session_id)
         s.output = {"turns": len(history)}
 
+    # ACL: only documents of this workspace the actor may see take part in
+    # routing, retrieval, library answers and citations.
+    visible = auth.visible_documents(actor, workspace_id, role, documents_metadata)
+
     # Questions about the collection itself: answer from the document list.
     # Not cached, so uploads and deletes show up immediately.
     if is_library_question(req.query):
         with trace.span("library_answer") as s:
-            answer = library_answer()
-            s.output = {"documents": len(documents_metadata)}
+            answer = library_answer(visible)
+            s.output = {"documents": len(visible)}
         return ChatResponse(answer=answer, mode="library")
 
     # Broad capability questions ("what can you do?"): answer from the agent
     # and document lists. Not cached — the cache would replay stale topic lists.
     if is_overview_question(req.query):
         with trace.span("overview_answer") as s:
-            answer = overview_answer(agents)
-            s.output = {"agents": list(agents), "documents": len(documents_metadata)}
+            answer = overview_answer(agents, visible)
+            s.output = {"agents": list(agents), "documents": len(visible)}
         return ChatResponse(answer=answer, mode="overview")
 
     # Follow-ups ("and for children?") become standalone questions for retrieval.
@@ -658,15 +714,16 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
         if req.agent:
             agent_id, scores = req.agent, {"forced": True}
         else:
-            routed_hits = retrieve(query, k, emb=emb, trace=trace)
+            routed_hits = retrieve(query, k, emb=emb, trace=trace, doc_ids=set(visible))
             agent_id, scores = route(routed_hits, description_similarity(emb), agents, documents_metadata)
         agent = agents[agent_id]
         s.output = {"agent": agent_id, "name": agent.name, "scores": scores}
 
     if agent_id == GENERAL and routed_hits is not None:
-        hits = routed_hits                         # already searched everything
+        hits = routed_hits                         # already searched everything visible
     else:
-        doc_ids = None if agent_id == GENERAL else documents_of(agent, documents_metadata)
+        doc_ids = (set(visible) if agent_id == GENERAL
+                   else documents_of(agent, documents_metadata) & set(visible))
         hits = retrieve(query, k, emb=emb, doc_ids=doc_ids, trace=trace)
 
     # Which chunks actually go to the model, numbered for citations.
@@ -693,7 +750,7 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
     use_cache = req.use_cache and not req.agent
     if use_cache:
         with trace.span("cache_lookup", input={"max_distance": semantic_cache.CACHE_MAX_DISTANCE}) as s:
-            cached = semantic_cache.lookup(app.state.cache, emb)
+            cached = semantic_cache.lookup(app.state.cache, emb, workspace_id)
             # Never replay a cached refusal: the current prompt answers those
             # questions, and a stale "I don't know" must not shadow that.
             # Also never replay across modes: a "general knowledge" answer
@@ -763,23 +820,26 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace, on_token=No
         with trace.span("cache_save"):
             semantic_cache.save(app.state.cache, emb, query, answer,
                                 {src.doc_id for src in sources if src.doc_id}, mode,
-                                [src.model_dump() for src in sources])
+                                [src.model_dump() for src in sources], workspace_id=workspace_id)
 
     return ChatResponse(answer=answer, mode=mode, sources=sources, agent=agent_id, rewritten_query=rewritten)
 
 @app.post("/search", response_model=list[SearchHit], dependencies=[Depends(security.limit_chat)])
-def search(req: SearchRequest):
+def search(req: SearchRequest, request: Request):
     """Return the chunks a question would retrieve, without calling the LLM.
 
-    Used by the MCP server so both interfaces share the same collection,
-    seed filtering and reranking.
+    Scoped to the actor's workspace and document ACLs. Used by the MCP server
+    so both interfaces share the same collection, seed filtering and reranking.
     """
+    actor = auth.require_actor(request)
     req.query = security.check_query(req.query)
     if req.agent and req.agent not in app.state.agents:
         raise HTTPException(status_code=400, detail=f"Unknown agent '{req.agent}'")
-    doc_ids = None
+    workspace_id, role = auth.resolve_workspace(app.state.store, actor, req.workspace_id)
+    visible = auth.visible_documents(actor, workspace_id, role, documents_metadata)
+    doc_ids = set(visible)
     if req.agent and req.agent != GENERAL:
-        doc_ids = documents_of(app.state.agents[req.agent], documents_metadata)
+        doc_ids &= documents_of(app.state.agents[req.agent], documents_metadata)
     k = max(1, min(req.k, RETRIEVAL_CANDIDATES))
     return [
         SearchHit(
@@ -794,18 +854,24 @@ def search(req: SearchRequest):
     ]
 
 @app.get("/agents")
-def list_agents():
-    """The specialist agents and how many documents each one searches."""
+def list_agents(request: Request, workspace_id: str | None = None):
+    """The specialist agents and how many documents each one searches (workspace-scoped)."""
+    actor = auth.require_actor(request)
+    ws_id, role = auth.resolve_workspace(app.state.store, actor, workspace_id)
+    visible = auth.visible_documents(actor, ws_id, role, documents_metadata)
     return [{"id": a.id, "name": a.name, "description": a.description,
-             "documents": len(documents_of(a, documents_metadata))}
+             "documents": len(documents_of(a, visible))}
             for a in app.state.agents.values()]
 
 
 @app.get("/sessions/{session_id}")
-def get_session(session_id: str):
-    """A conversation's messages. The session id (random, 128 bits) is the access key."""
+def get_session(session_id: str, request: Request):
+    """A conversation's messages. Only its owner (or a platform admin) may read it."""
+    actor = auth.require_actor(request)
     session = app.state.store.get_session(session_id)
     if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if session.get("user_id") != actor.get("id") and not actor.get("is_platform_admin"):
         raise HTTPException(status_code=404, detail="Session not found")
     return session
 
@@ -814,8 +880,12 @@ def get_session(session_id: str):
 def feedback(req: FeedbackRequest, request: Request):
     """Thumbs up (1) or down (-1) on an answer, shown next to its trace."""
     security.limit_chat(request)
+    actor = auth.require_actor(request)
     if req.rating not in (1, -1):
         raise HTTPException(status_code=400, detail="rating must be 1 or -1")
+    trace = app.state.store.get_trace(req.trace_id)
+    if not trace or (trace.get("user_id") != actor.get("id") and not actor.get("is_platform_admin")):
+        raise HTTPException(status_code=404, detail="Trace not found")
     if not app.state.store.add_feedback(req.trace_id, req.rating, req.comment):
         raise HTTPException(status_code=404, detail="Trace not found")
     return {"ok": True}
@@ -834,8 +904,11 @@ async def health_check():
     }
 
 @app.get("/chat/documents/info")
-async def get_document_info():
-    docs = [{"id": k, "filename": v.get("filename")} for k, v in documents_metadata.items()]
+async def get_document_info(request: Request, workspace_id: str | None = None):
+    actor = auth.require_actor(request)
+    ws_id, role = auth.resolve_workspace(app.state.store, actor, workspace_id)
+    visible = auth.visible_documents(actor, ws_id, role, documents_metadata)
+    docs = [{"id": k, "filename": v.get("filename")} for k, v in visible.items()]
     return {"total_documents": len(docs), "documents": docs}
 
 @app.get("/test")

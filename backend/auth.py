@@ -124,3 +124,108 @@ def require_platform_admin(request: Request) -> dict:
     if not user["is_platform_admin"]:
         raise HTTPException(403, "Platform admin role required")
     return user
+
+
+# ---------- actors: signed-in user or legacy X-Admin-Key (scripts/MCP) ----------
+def machine_admin(request: Request) -> dict | None:
+    """The legacy ADMIN_API_KEY acting as a machine platform admin, or None."""
+    from fastapi import Request as _Req  # noqa: F401  (documentation only)
+
+    expected = os.getenv("ADMIN_API_KEY", "")
+    given = request.headers.get("x-admin-key", "")
+    if expected and given and hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
+        return {"id": None, "email": "admin-key", "name": "Admin key", "is_platform_admin": True,
+                "disabled": False, "machine": True}
+    return None
+
+
+def actor_from_request(request: Request) -> dict | None:
+    return user_from_request(request) or machine_admin(request)
+
+
+def require_actor(request: Request) -> dict:
+    actor = actor_from_request(request)
+    if not actor:
+        raise HTTPException(401, "Sign in required")
+    return actor
+
+
+# ---------- workspaces & document access ----------
+def resolve_workspace(store, actor: dict, requested: str | None = None) -> tuple[str, str]:
+    """(workspace_id, role) for this actor. Defaults to their first workspace."""
+    if requested:
+        workspace = store.get_workspace(requested)
+        if not workspace:
+            raise HTTPException(404, "Workspace not found")
+        if actor.get("id"):
+            membership = store.get_membership(requested, actor["id"])
+            if membership:
+                return requested, membership["role"]
+        if actor.get("is_platform_admin"):
+            return requested, "owner"
+        raise HTTPException(403, "You are not a member of this workspace")
+
+    if actor.get("id"):
+        workspaces = store.list_user_workspaces(actor["id"])
+        if workspaces:
+            return workspaces[0]["id"], workspaces[0]["role"]
+    if actor.get("is_platform_admin"):
+        store.ensure_default_workspace()
+        return store.DEFAULT_WORKSPACE, "owner"
+    raise HTTPException(403, "You do not belong to a workspace")
+
+
+def can_edit(role: str, actor: dict | None = None) -> bool:
+    return role in ("owner", "admin", "editor") or bool(actor and actor.get("is_platform_admin"))
+
+
+def can_admin(role: str, actor: dict | None = None) -> bool:
+    return role in ("owner", "admin") or bool(actor and actor.get("is_platform_admin"))
+
+
+def doc_workspace(meta: dict) -> str:
+    return meta.get("workspace_id") or "default"
+
+
+def can_see_document(actor: dict, workspace_id: str, role: str, meta: dict) -> bool:
+    """ACL: workspace members see workspace documents; private documents only
+    their uploader and the workspace's admins/owners (and platform admins)."""
+    if doc_workspace(meta) != workspace_id:
+        return False
+    if actor.get("is_platform_admin") or role in ("owner", "admin"):
+        return True
+    if (meta.get("visibility") or "workspace") == "workspace":
+        return True
+    return bool(actor.get("id")) and meta.get("uploaded_by") == actor.get("id")
+
+
+def visible_documents(actor: dict, workspace_id: str, role: str, documents_metadata: dict) -> dict:
+    return {doc_id: meta for doc_id, meta in documents_metadata.items()
+            if can_see_document(actor, workspace_id, role, meta)}
+
+
+def document_access(store, actor: dict, document_id: str, documents_metadata: dict,
+                    admin: bool = False) -> tuple[dict, str, str]:
+    """Find a document the actor may access; raise 404/403 otherwise.
+
+    Returns (meta, workspace_id, role). Missing documents and documents in
+    another workspace both answer 404, so ids cannot be probed across tenants.
+    """
+    meta = documents_metadata.get(document_id)
+    if not meta:
+        raise HTTPException(404, "Document not found")
+    workspace_id = doc_workspace(meta)
+    if not store.get_workspace(workspace_id):
+        raise HTTPException(404, "Document not found")
+    if actor.get("is_platform_admin"):
+        role = "owner"
+    else:
+        membership = store.get_membership(workspace_id, actor["id"]) if actor.get("id") else None
+        if not membership:
+            raise HTTPException(404, "Document not found")
+        role = membership["role"]
+    if not can_see_document(actor, workspace_id, role, meta):
+        raise HTTPException(404, "Document not found")
+    if admin and role not in ("owner", "admin"):
+        raise HTTPException(403, "Workspace admin role required")
+    return meta, workspace_id, role

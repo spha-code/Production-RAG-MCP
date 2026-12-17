@@ -204,8 +204,9 @@ def remove_workspace_member(workspace_id: str, user_id: str, request: Request):
 
 
 @router.get("/sessions")
-def list_sessions(request: Request, limit: int = 50, offset: int = 0, search: str = ""):
-    return request.app.state.store.list_sessions(min(limit, 500), max(offset, 0), search)
+def list_sessions(request: Request, limit: int = 50, offset: int = 0, search: str = "",
+                  workspace_id: str | None = None):
+    return request.app.state.store.list_sessions(min(limit, 500), max(offset, 0), search, workspace_id)
 
 
 @router.get("/sessions/{session_id}")
@@ -238,8 +239,10 @@ def delete_session(request: Request, session_id: str):
 
 
 @router.get("/traces")
-def list_traces(request: Request, limit: int = 50, offset: int = 0, status: str | None = None):
-    return request.app.state.store.list_traces(min(limit, 500), max(offset, 0), status=status)
+def list_traces(request: Request, limit: int = 50, offset: int = 0, status: str | None = None,
+                workspace_id: str | None = None):
+    return request.app.state.store.list_traces(min(limit, 500), max(offset, 0), status=status,
+                                               workspace_id=workspace_id)
 
 
 @router.get("/traces/{trace_id}")
@@ -255,7 +258,9 @@ def documents(request: Request):
     """Every document with the agent that owns it."""
     agents = request.app.state.agents
     return [{"document_id": d, "filename": m.get("filename"), "total_chunks": m.get("total_chunks"),
-             "agent": agent_of_document(m, agents), "assigned": bool(m.get("agent"))}
+             "agent": agent_of_document(m, agents), "assigned": bool(m.get("agent")),
+             "workspace_id": m.get("workspace_id") or "default",
+             "visibility": m.get("visibility") or "workspace"}
             for d, m in documents_metadata.items()]
 
 

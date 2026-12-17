@@ -1,19 +1,25 @@
 const API_BASE = window.location.origin + '/api';
 let uploadQueue = [];
 let isUploading = false;
-// Conversation memory lives on the server; the browser only keeps the session id.
-let currentSessionId = localStorage.getItem('ragSessionId') || null;
+// Conversation memory lives on the server; the browser only keeps the session id
+// (per user account, so switching accounts never resumes someone else's chat).
+let currentSessionId = null;
 let responseTimes = [];
 let chatLog = [];   // every message shown, for Export Chat
+let me = null;              // signed-in user, or null
+let myWorkspaces = [];      // [{id, name, role}]
+let currentWorkspaceId = localStorage.getItem('ragWorkspaceId') || null;
+let needsSetup = false;     // no accounts exist yet
+let registrationOpen = true;
+let creatingAccount = false;
 
 // ========== INITIALIZATION ==========
 document.addEventListener('DOMContentLoaded', () => {
     setupDragAndDrop();
     setupFileInputs();
-    loadDocumentLibrary();
     setupEventListeners();
     checkBackendConnection();
-    loadAgents();
+    loadAuth();
     // Buttons declare data-action="functionName" (and data-arg) instead of inline
     // onclick, so the Content-Security-Policy can forbid inline scripts.
     document.addEventListener('click', (e) => {
@@ -37,10 +43,19 @@ const ACTIONS = {
 let agentsMap = {};    // agent id -> display name, for the library badges
 let lastDocs = [];     // last loaded document list, re-rendered when agents arrive
 
+function workspaceQuery() {
+    return currentWorkspaceId ? `?workspace_id=${encodeURIComponent(currentWorkspaceId)}` : '';
+}
+
 async function loadAgents() {
     const select = document.getElementById('agentSelect');
+    if (!select) return;
     try {
-        const agents = await (await fetch(`${API_BASE}/agents`)).json();
+        const res = await fetch(`${API_BASE}/agents${workspaceQuery()}`, { credentials: 'same-origin' });
+        if (!res.ok) return;
+        const agents = await res.json();
+        // keep the "Auto" option and rebuild the specialist list for this workspace
+        while (select.options.length > 1) select.remove(1);
         agentsMap = Object.fromEntries(agents.map(a => [a.id, a.name]));
         if (lastDocs.length) renderDocumentList(lastDocs, document.getElementById('docList'));
         if (!select) return;
@@ -72,6 +87,125 @@ function setupEventListeners() {
     if (sendButton) {
         sendButton.addEventListener('click', sendMessage);
     }
+
+    // ---- accounts: sign in / register / sign out / switch workspace ----
+    const authForm = document.getElementById('authForm');
+    if (authForm) authForm.addEventListener('submit', submitAuth);
+    const createBtn = document.getElementById('authCreateBtn');
+    if (createBtn) createBtn.addEventListener('click', () => {
+        creatingAccount = !creatingAccount;
+        document.getElementById('authError').hidden = true;
+        applyAuthUI();
+    });
+    const signOutBtn = document.getElementById('signOutBtn');
+    if (signOutBtn) signOutBtn.addEventListener('click', signOut);
+    const wsSelect = document.getElementById('workspaceSelect');
+    if (wsSelect) wsSelect.addEventListener('change', async () => {
+        currentWorkspaceId = wsSelect.value;
+        localStorage.setItem('ragWorkspaceId', currentWorkspaceId);
+        currentSessionId = null;             // start a fresh conversation in the new workspace
+        await Promise.all([loadAgents(), loadDocumentLibrary()]);
+    });
+}
+
+// ========== ACCOUNTS & WORKSPACES ==========
+function showAuthError(message) {
+    const el = document.getElementById('authError');
+    if (!el) return;
+    el.hidden = !message;
+    el.textContent = message || '';
+}
+
+function applyAuthUI() {
+    const signedIn = !!me;
+    document.body.classList.toggle('logged-out', !signedIn);
+    document.getElementById('accountBar').hidden = !signedIn;
+    document.getElementById('authGate').hidden = signedIn;
+    const chatInput = document.getElementById('chatInput');
+    const sendBtn = document.getElementById('sendButton');
+    if (chatInput) {
+        chatInput.disabled = !signedIn;
+        chatInput.placeholder = signedIn ? 'Ask anything... (Press Enter to send)' : 'Sign in to ask questions';
+    }
+    if (sendBtn) sendBtn.disabled = !signedIn;
+    if (signedIn) {
+        document.getElementById('accountWho').textContent = `${me.name || me.email} · ${me.email}`;
+        const sel = document.getElementById('workspaceSelect');
+        sel.replaceChildren(...myWorkspaces.map(w => {
+            const opt = document.createElement('option');
+            opt.value = w.id;
+            opt.textContent = `${w.name} (${w.role})`;
+            return opt;
+        }));
+        sel.value = currentWorkspaceId || (myWorkspaces[0] && myWorkspaces[0].id) || '';
+        sel.hidden = myWorkspaces.length < 2;
+        return;
+    }
+    const registerMode = needsSetup || creatingAccount;
+    const nameInput = document.getElementById('authName');
+    nameInput.hidden = !registerMode;
+    document.getElementById('authGateTitle').textContent = needsSetup ? 'Create the owner account' : 'Sign in';
+    document.getElementById('authGateSub').textContent = needsSetup
+        ? 'First run: the first account becomes platform admin and owns the default workspace.'
+        : 'to ask questions and manage your workspace documents.';
+    document.getElementById('authSubmit').textContent = needsSetup
+        ? 'Create owner account' : (registerMode ? 'Create account' : 'Sign in');
+    const createBtn = document.getElementById('authCreateBtn');
+    createBtn.hidden = needsSetup || !registrationOpen;
+    createBtn.textContent = creatingAccount ? 'Back to sign in' : 'Create account';
+    document.getElementById('authPassword').autocomplete = registerMode ? 'new-password' : 'current-password';
+}
+
+async function loadAuth() {
+    try {
+        const res = await fetch(`${API_BASE}/auth/me`, { credentials: 'same-origin' });
+        const data = await res.json();
+        me = data.user || null;
+        myWorkspaces = data.workspaces || [];
+        needsSetup = !!data.needs_setup;
+        registrationOpen = data.registration_open !== false;
+        const ids = myWorkspaces.map(w => w.id);
+        if (me && (!currentWorkspaceId || !ids.includes(currentWorkspaceId))) {
+            currentWorkspaceId = ids[0] || null;
+        }
+        if (currentWorkspaceId) localStorage.setItem('ragWorkspaceId', currentWorkspaceId);
+        currentSessionId = me ? localStorage.getItem(`ragSessionId:${me.id}`) : null;
+    } catch (e) {
+        me = null;
+        myWorkspaces = [];
+    }
+    applyAuthUI();
+    if (me) await Promise.all([loadAgents(), loadDocumentLibrary()]);
+}
+
+async function submitAuth(e) {
+    e.preventDefault();
+    const registerMode = needsSetup || creatingAccount;
+    const body = {
+        email: document.getElementById('authEmail').value.trim(),
+        password: document.getElementById('authPassword').value,
+    };
+    if (registerMode) body.name = document.getElementById('authName').value.trim();
+    try {
+        const res = await fetch(`${API_BASE}${registerMode ? '/auth/register' : '/auth/login'}`, {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            showAuthError(typeof data.detail === 'string' ? data.detail : 'Sign in failed.');
+            return;
+        }
+        location.reload();
+    } catch (err) {
+        showAuthError('Backend unreachable.');
+    }
+}
+
+async function signOut() {
+    try { await fetch(`${API_BASE}/auth/logout`, { method: 'POST', credentials: 'same-origin' }); } catch (e) { /* ignore */ }
+    localStorage.removeItem('ragWorkspaceId');
+    location.reload();
 }
 
 // ========== BACKEND CONNECTION ==========
@@ -132,8 +266,18 @@ async function uploadSingleFile(file, index) {
     try {
         const formData = new FormData();
         formData.append('file', file);
+        if (currentWorkspaceId) formData.append('workspace_id', currentWorkspaceId);
+        formData.append('visibility', document.getElementById('uploadVisibility')?.value || 'workspace');
 
-        const res = await fetch(`${API_BASE}/upload/`, { method: 'POST', body: formData });
+        const res = await fetch(`${API_BASE}/upload/`, { method: 'POST', body: formData, credentials: 'same-origin' });
+        if (res.status === 401) {
+            if (statusEl) {
+                statusEl.className = 'file-status status-error';
+                statusEl.textContent = 'Please sign in first';
+            }
+            loadAuth();
+            return;
+        }
         if (res.status === 409) {
             const data = await res.json();
             if (statusEl) {
@@ -186,13 +330,21 @@ async function sendMessage() {
     try {
         const res = await fetch(`${API_BASE}/chat/stream`, {
             method: 'POST',
+            credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 query,
                 session_id: currentSessionId,
-                agent: document.getElementById('agentSelect')?.value || null
+                agent: document.getElementById('agentSelect')?.value || null,
+                workspace_id: currentWorkspaceId || null
             })
         });
+
+        if (res.status === 401) {
+            addChatMessage('⚠️ Your session expired. Please sign in again.', 'bot', 'system');
+            loadAuth();
+            return;
+        }
 
         if (res.status === 429) {
             const wait = res.headers.get('Retry-After') || '60';
@@ -213,7 +365,7 @@ async function sendMessage() {
         }
         if (data.session_id) {
             currentSessionId = data.session_id;
-            localStorage.setItem('ragSessionId', currentSessionId);
+            if (me) localStorage.setItem(`ragSessionId:${me.id}`, currentSessionId);
         }
 
         recordResponseTime(Date.now() - startTime);
@@ -424,7 +576,7 @@ async function loadDocumentLibrary() {
     const listEl = document.getElementById('docList');
     const docCount = document.getElementById('docCount');
     try {
-        const res = await fetch(`${API_BASE}/upload/documents`);
+        const res = await fetch(`${API_BASE}/upload/documents${workspaceQuery()}`, { credentials: 'same-origin' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const docs = data.documents || [];
@@ -579,7 +731,7 @@ async function openDocPreview(doc) {
     modal.hidden = false;
 
     try {
-        const res = await fetch(`${API_BASE}/upload/documents/${encodeURIComponent(doc.document_id)}/text`);
+        const res = await fetch(`${API_BASE}/upload/documents/${encodeURIComponent(doc.document_id)}/text`, { credentials: 'same-origin' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const text = data.text || '';
@@ -600,7 +752,7 @@ async function deleteDocument(documentId) {
     if (!documentId || !confirm('Delete this document and its indexed chunks?')) return;
     try {
         const del = (key) => fetch(`${API_BASE}/upload/documents/${encodeURIComponent(documentId)}`, {
-            method: 'DELETE', headers: key ? { 'X-Admin-Key': key } : {}
+            method: 'DELETE', credentials: 'same-origin', headers: key ? { 'X-Admin-Key': key } : {}
         });
         let res = await del(sessionStorage.getItem('adminKey'));
         if (res.status === 401) {
@@ -685,7 +837,7 @@ function uploadTestDocument() {
 async function checkUploadStatus() {
     await loadDocumentLibrary();
     try {
-        const data = await (await fetch(`${API_BASE}/upload/documents`)).json();
+        const data = await (await fetch(`${API_BASE}/upload/documents${workspaceQuery()}`, { credentials: 'same-origin' })).json();
         showSystemOutput(`${data.total_documents} document(s) indexed.`);
     } catch (e) {
         showSystemOutput('Could not reach the backend.');
@@ -760,7 +912,7 @@ function buildFeedback(traceId) {
         btn.addEventListener('click', async () => {
             const comment = rating < 0 ? (prompt('What was wrong? (optional)') || '') : '';
             await fetch(`${API_BASE}/feedback`, {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ trace_id: traceId, rating, comment })
             });
             bar.querySelectorAll('button').forEach(b => b.disabled = true);
@@ -784,7 +936,7 @@ function clearChat() {
     while (container.children.length > 1) container.lastElementChild.remove();
     chatLog = [];
     currentSessionId = null;                     // the next message starts a new session
-    localStorage.removeItem('ragSessionId')
+    if (me) localStorage.removeItem(`ragSessionId:${me.id}`);
     updateChatModeIndicator('general');
     showSystemOutput('Chat cleared.');
 }
