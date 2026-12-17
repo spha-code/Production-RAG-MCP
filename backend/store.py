@@ -721,6 +721,13 @@ class Store:
         rows = self._run("DELETE FROM ingest_jobs WHERE document_id = ? RETURNING id", (document_id,))
         return len(rows)
 
+    def ingest_queue_counts(self) -> dict:
+        out = {"queued": 0, "processing": 0}
+        for row in self._run("SELECT status, COUNT(*) AS n FROM ingest_jobs "
+                             "WHERE status IN ('queued', 'processing') GROUP BY status"):
+            out[row["status"]] = row["n"]
+        return out
+
     # ---------- connectors (Phase 1 · PR 2) ----------
     @staticmethod
     def _connector_dict(row) -> dict:

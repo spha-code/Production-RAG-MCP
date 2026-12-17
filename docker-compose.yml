@@ -12,6 +12,9 @@ services:
       HYBRID_ENABLED: ${HYBRID_ENABLED:-true}
       # Web search for general questions: WEB_SEARCH_ENABLED=false turns it off
       WEB_SEARCH_ENABLED: ${WEB_SEARCH_ENABLED:-true}
+      # Prometheus /metrics endpoint is admin-protected unless METRICS_PUBLIC=true
+      # (nginx blocks /api/metrics publicly; Prometheus scrapes backend:8000 directly)
+      METRICS_PUBLIC: ${METRICS_PUBLIC:-false}
       # Answers: "gemini" (needs GEMINI_API_KEY) or "local" (llama-server on the host)
       LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
       LOCAL_LLM_URL: ${LOCAL_LLM_URL:-http://host.docker.internal:8081/v1}
@@ -50,6 +53,21 @@ services:
     ports:
       # Localhost only: MCP endpoint at http://127.0.0.1:8001/mcp
       - "127.0.0.1:8001:8001"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - app-net
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: rag-prometheus
+    profiles: ["observability"]          # optional: docker compose --profile observability up -d
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
     depends_on:
       backend:
         condition: service_healthy

@@ -28,6 +28,8 @@ from urllib.parse import urljoin, urlparse
 import requests
 from lxml import html as lxml_html
 
+from backend import metrics
+
 CONNECTOR_UA = "ProductionRAG-Connector/1.0 (+self-hosted)"
 MAX_PAGE_BYTES = 2 * 1024 * 1024
 MAX_REDIRECTS = 3
@@ -317,7 +319,9 @@ def sync_connector(app, connector_id: str, fetcher=None) -> dict | None:
         store.update_connector(connector_id, status="error",
                                last_error=f"{type(exc).__name__}: {str(exc)[:200]}",
                                last_sync_at=time.time(), last_summary=summary)
-    return store.get_connector(connector_id)
+    final = store.get_connector(connector_id)
+    metrics.CONNECTOR_SYNCS.labels("ok" if final and final.get("status") == "idle" else "error").inc()
+    return final
 
 
 class ConnectorManager:

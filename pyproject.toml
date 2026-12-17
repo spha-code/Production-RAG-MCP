@@ -14,6 +14,7 @@ dependencies = [
     "mcp>=2.0.0",
     "openpyxl>=3.1.5",
     "pandas>=2.2.0",
+    "prometheus-client>=0.27.0",
     "pymupdf>=2.2",
     "pypdf>=6.5.0",
     "pytesseract>=0.3.13",
@@ -24,6 +25,7 @@ dependencies = [
     "rank-bm25>=0.2.2",
     "requests>=2.31.0",
     "sentence-transformers>=2.5.0",
+    "sentry-sdk>=3.1.0",
     "uvicorn>=0.27.0",
 ]
 
