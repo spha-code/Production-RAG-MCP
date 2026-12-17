@@ -33,6 +33,7 @@ def test_chat_is_rate_limited_per_client(client, mock_llm, monkeypatch):
 
 def test_deleting_a_document_needs_the_admin_key_once_configured(client, monkeypatch):
     doc_id = _upload(client).json()["document_id"]
+    client.post("/auth/logout")        # signed-out caller: only the key can delete now
     monkeypatch.setenv("ADMIN_API_KEY", "k3y")
     assert client.delete(f"/upload/documents/{doc_id}").status_code == 401
     assert client.delete(f"/upload/documents/{doc_id}", headers={"X-Admin-Key": "wrong"}).status_code == 401

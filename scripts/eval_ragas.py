@@ -115,7 +115,13 @@ def build_metrics(judge, embeddings, names: list[str]):
 
 def ask_chat(backend: str, query: str, k: int, timeout: float) -> dict:
     url = backend.rstrip("/") + "/chat"
-    res = requests.post(url, json={"query": query, "k": k, "use_cache": False}, timeout=timeout)
+    # The chat endpoint needs a signed-in user; the eval harness authenticates
+    # with the backend's ADMIN_API_KEY (acts as a platform admin in the
+    # default workspace).
+    key = os.environ.get("ADMIN_API_KEY") or os.environ.get("RAG_API_KEY")
+    headers = {"X-Admin-Key": key} if key else {}
+    res = requests.post(url, json={"query": query, "k": k, "use_cache": False},
+                        headers=headers, timeout=timeout)
     res.raise_for_status()
     data = res.json()
     answer = str(data.get("answer") or "")

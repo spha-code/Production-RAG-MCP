@@ -1,7 +1,13 @@
 # tests/conftest.py
+import sys
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from helpers import sign_in  # noqa: E402
 
 from backend.app import app
 from backend.routes.upload import documents_metadata
@@ -15,15 +21,7 @@ def no_web_search_by_default(monkeypatch):
     monkeypatch.setenv("WEB_SEARCH_ENABLED", "false")
 
 
-@pytest.fixture
-def client(tmp_path, monkeypatch):
-    """
-    Run the real app inside an empty temp folder.
-
-    The app uses relative paths (./chroma, ./documents), so changing the
-    working directory keeps tests away from your real database and uploads.
-    The real embedding model is used (it's local and cached after first run).
-    """
+def _prepare_tmp(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     # The developer's .env may define ADMIN_API_KEY, which would make destructive
     # endpoints demand a header in every test. Unset it here: tests that need the
@@ -31,9 +29,30 @@ def client(tmp_path, monkeypatch):
     monkeypatch.delenv("ADMIN_API_KEY", raising=False)
     documents_metadata.clear()
 
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    """
+    Run the real app inside an empty temp folder, signed in as the workspace
+    owner (first account -> platform admin of the default workspace).
+
+    The app uses relative paths (./chroma, ./documents), so changing the
+    working directory keeps tests away from your real database and uploads.
+    The real embedding model is used (it's local and cached after first run).
+    """
+    _prepare_tmp(tmp_path, monkeypatch)
+    with TestClient(app) as c:
+        sign_in(c)
+        yield c
+    documents_metadata.clear()
+
+
+@pytest.fixture
+def anon_client(tmp_path, monkeypatch):
+    """Same isolated app, but nobody is signed in (for auth/isolation tests)."""
+    _prepare_tmp(tmp_path, monkeypatch)
     with TestClient(app) as c:
         yield c
-
     documents_metadata.clear()
 
 

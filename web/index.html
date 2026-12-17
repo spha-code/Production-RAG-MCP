@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Production RAG - Document Intelligence Platform</title>
-    <link rel="stylesheet" href="style.css?v=2">
+    <link rel="stylesheet" href="style.css?v=3">
 
 </head>
 
@@ -23,6 +23,29 @@
                     ● Connected
                 </div>
             </div>
+        </div>
+
+        <!-- Account bar (signed in) -->
+        <div id="accountBar" class="account-bar" hidden>
+            <span class="account-label">Signed in as <strong id="accountWho"></strong></span>
+            <select id="workspaceSelect" class="agent-select" title="Workspace"></select>
+            <button class="btn btn-secondary" id="signOutBtn" type="button">Sign out</button>
+        </div>
+
+        <!-- Sign in / first-run owner setup -->
+        <div id="authGate" class="auth-gate" hidden>
+            <div class="auth-gate-head">
+                <h2 class="section-title" id="authGateTitle">Sign in</h2>
+                <p id="authGateSub" class="auth-gate-sub">to ask questions and manage your workspace documents.</p>
+            </div>
+            <div id="authError" class="auth-error" hidden></div>
+            <form id="authForm" class="auth-form" autocomplete="on">
+                <input id="authName" class="auth-input" type="text" placeholder="Your name" autocomplete="name" hidden>
+                <input id="authEmail" class="auth-input" type="email" placeholder="Email" autocomplete="username" required>
+                <input id="authPassword" class="auth-input" type="password" placeholder="Password (8+ chars)" autocomplete="current-password" required>
+                <button type="submit" class="btn btn-primary" id="authSubmit">Sign in</button>
+                <button type="button" class="btn btn-secondary" id="authCreateBtn">Create account</button>
+            </form>
         </div>
 
         <!-- Main Content -->
@@ -44,6 +67,13 @@
 
                 <input type="file" id="fileInput" class="file-input" multiple accept=".txt,.md,.pdf,.docx,.csv">
                 <input type="file" id="folderInput" class="file-input" webkitdirectory directory multiple>
+
+                <label class="upload-visibility">New uploads:
+                    <select id="uploadVisibility" class="agent-select" title="Who can see documents you upload?">
+                        <option value="workspace">Visible to workspace</option>
+                        <option value="private">Private to me</option>
+                    </select>
+                </label>
 
                 <div class="file-list" id="fileList"></div>
 
@@ -172,7 +202,7 @@
             </div>
         </div>
     </div>
-    <script src="script.js?v=2"></script>
+    <script src="script.js?v=3"></script>
 
 </body>
 

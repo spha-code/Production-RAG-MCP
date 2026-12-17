@@ -45,6 +45,8 @@ services:
       # The MCP server calls the backend; it does not open Chroma itself.
       RAG_API_URL: http://backend:8000
       MCP_HOST: 0.0.0.0
+      # Machine auth for the workspace-scoped backend (/search, document reads)
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
     ports:
       # Localhost only: MCP endpoint at http://127.0.0.1:8001/mcp
       - "127.0.0.1:8001:8001"

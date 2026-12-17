@@ -82,13 +82,13 @@ def test_an_error_is_recorded_in_the_trace(client, mock_llm, admin_key):
 
 
 # ---------- admin ----------
-def test_admin_is_off_without_a_key_and_rejects_a_wrong_one(client, monkeypatch):
+def test_admin_is_off_without_a_key_and_rejects_a_wrong_one(anon_client, monkeypatch):
     monkeypatch.delenv("ADMIN_API_KEY", raising=False)
-    assert client.get("/admin/sessions").status_code == 503
+    assert anon_client.get("/admin/sessions").status_code == 503
     monkeypatch.setenv("ADMIN_API_KEY", "right")
-    assert client.get("/admin/sessions", headers={"X-Admin-Key": "wrong"}).status_code == 401
-    assert client.get("/admin/sessions").status_code == 401
-    assert client.get("/admin/sessions", headers={"X-Admin-Key": "right"}).status_code == 200
+    assert anon_client.get("/admin/sessions", headers={"X-Admin-Key": "wrong"}).status_code == 401
+    assert anon_client.get("/admin/sessions").status_code == 401
+    assert anon_client.get("/admin/sessions", headers={"X-Admin-Key": "right"}).status_code == 200
 
 
 def test_admin_lists_exports_and_deletes_sessions(client, mock_llm, admin_key):

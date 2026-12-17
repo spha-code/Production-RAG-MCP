@@ -34,9 +34,9 @@ def start(client, **body):
     return response, popen
 
 
-def test_eval_endpoints_need_the_admin_key(client, admin_key):
-    assert client.get("/admin/eval/status").status_code == 401
-    assert client.get("/admin/eval/status", headers={"X-Admin-Key": "wrong"}).status_code == 401
+def test_eval_endpoints_need_the_admin_key(anon_client, admin_key):
+    assert anon_client.get("/admin/eval/status").status_code == 401
+    assert anon_client.get("/admin/eval/status", headers={"X-Admin-Key": "wrong"}).status_code == 401
 
 
 def test_status_starts_idle(client, admin_key):
@@ -129,8 +129,8 @@ def test_eval_models_lists_gemini_chat_models(client, admin_key, monkeypatch):
     assert data["default"] == "gemini-flash-lite-latest"
 
 
-def test_eval_models_needs_the_admin_key_and_falls_back(client, admin_key, monkeypatch):
-    assert client.get("/admin/eval/models").status_code == 401
+def test_eval_models_needs_the_admin_key_and_falls_back(anon_client, admin_key, monkeypatch):
+    assert anon_client.get("/admin/eval/models").status_code == 401
 
     def boom(*a, **k):
         raise ConnectionError("offline")
@@ -139,5 +139,5 @@ def test_eval_models_needs_the_admin_key_and_falls_back(client, admin_key, monke
     monkeypatch.setattr(admin.requests, "get", boom)
     monkeypatch.setitem(admin._eval_models_cache, "at", 0.0)
     monkeypatch.setitem(admin._eval_models_cache, "models", None)
-    data = client.get("/admin/eval/models", headers=ADMIN).json()
+    data = anon_client.get("/admin/eval/models", headers=ADMIN).json()
     assert data["models"][0] == "gemini-flash-lite-latest"

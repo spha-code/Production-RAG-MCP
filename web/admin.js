@@ -77,7 +77,8 @@ async function loadList() {
         sessions.forEach(s => list.appendChild(el('li', { 'data-id': s.id, onclick: () => { location.hash = `session=${s.id}`; } },
             el('div', { class: 'title' }, s.title || '(untitled)'),
             el('div', { class: 'sub' }, el('span', {}, when(s.updated_at)), el('span', {}, `${s.messages} msgs`),
-               s.agent ? el('span', { class: 'pill agent' }, s.agent) : null))));
+               s.agent ? el('span', { class: 'pill agent' }, s.agent) : null,
+               s.workspace_id ? el('span', { class: 'pill' }, `ws: ${s.workspace_id}`) : null))));
     } else if (tab === 'traces') {
         const status = $('errorsOnly').checked ? '&status=error' : '';
         const traces = await (await api(`/admin/traces?limit=200${status}`)).json();
@@ -112,7 +113,9 @@ async function showSession(id) {
             el('dt', {}, 'Session'), el('dd', {}, s.id),
             el('dt', {}, 'Created'), el('dd', {}, when(s.created_at)),
             el('dt', {}, 'Last activity'), el('dd', {}, when(s.updated_at)),
-            el('dt', {}, 'Agent'), el('dd', {}, s.agent || '-')),
+            el('dt', {}, 'Agent'), el('dd', {}, s.agent || '-'),
+            el('dt', {}, 'Workspace'), el('dd', {}, s.workspace_id || 'default'),
+            el('dt', {}, 'User'), el('dd', {}, s.user_id || 'legacy')),
         el('div', { class: 'toolbar' },
             el('button', { onclick: () => exportSession(s.id) }, '⬇ Export JSON'),
             el('button', { class: 'danger', onclick: () => deleteSession(s.id) }, '🗑 Delete session')),
@@ -219,6 +222,7 @@ async function showTrace(id) {
             el('span', { class: 'pill' }, ms(t.duration_ms)),
             out.agent ? el('span', { class: 'pill agent' }, `agent: ${out.agent}`) : null,
             out.mode ? el('span', { class: 'pill' }, `mode: ${out.mode}`) : null,
+            t.workspace_id ? el('span', { class: 'pill' }, `ws: ${t.workspace_id}`) : null,
             out.cached ? el('span', { class: 'pill' }, '⚡ cached') : null,
             t.meta?.llm_provider ? el('span', { class: 'pill' }, `llm: ${t.meta.llm_provider}`) : null,
             t.session_id ? el('button', { onclick: () => { location.hash = `session=${t.session_id}`; } }, '↩ session') : null),

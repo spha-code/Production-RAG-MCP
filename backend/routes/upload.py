@@ -15,8 +15,7 @@ from pypdf import PdfReader
 from docx import Document
 import chardet
 
-from backend import semantic_cache
-from backend import security
+from backend import auth, semantic_cache, security
 from backend.agents import agent_of_document
 from fastapi import Depends
 from fastapi.concurrency import run_in_threadpool
@@ -241,9 +240,12 @@ def process_document_sync(
     Wrapper for process_document used by app.py during startup re-indexing.
     """
     return process_document(file_path, filename, file_type, chunk_size, chunk_overlap)
-def find_duplicate(text_hash: str) -> Dict[str, Any] | None:
-    """Return the already uploaded document with the same text, if any."""
-    for meta in documents_metadata.values():
+def find_duplicate(text_hash: str, visible: Dict[str, Dict[str, Any]] | None = None) -> Dict[str, Any] | None:
+    """Return the already uploaded document with the same text, if any.
+
+    `visible` limits the comparison to documents the uploader may see (their
+    workspace and ACLs), so duplicates never reveal private documents."""
+    for meta in (documents_metadata if visible is None else visible).values():
         if meta.get("text_hash") == text_hash:
             return meta
     return None
@@ -257,10 +259,21 @@ async def upload_document(
     file: UploadFile = File(...),
     metadata: str = Form('{}'),
     chunk_size: int = Form(1000),
-    chunk_overlap: int = Form(200)
+    chunk_overlap: int = Form(200),
+    workspace_id: str = Form(""),
+    visibility: str = Form("workspace"),
 ):
     if not file.filename:
         raise HTTPException(400, "No filename provided")
+
+    # Who is uploading, into which workspace, and may they add documents there?
+    actor = auth.require_actor(request)
+    workspace_id, role = auth.resolve_workspace(request.app.state.store, actor, workspace_id or None)
+    if not auth.can_edit(role, actor):
+        raise HTTPException(403, "Editor role required to upload documents in this workspace")
+    if visibility not in ("workspace", "private"):
+        raise HTTPException(400, "visibility must be 'workspace' or 'private'")
+    visible = auth.visible_documents(actor, workspace_id, role, documents_metadata)
         
     ext = Path(file.filename).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
@@ -298,7 +311,7 @@ async def upload_document(
         raise
 
     # Guardrail: same extracted text = same document, whatever the file is called.
-    existing = find_duplicate(result["text_hash"])
+    existing = find_duplicate(result["text_hash"], visible)
     if existing:
         shutil.rmtree(doc_folder, ignore_errors=True)
         raise HTTPException(409, {
@@ -323,6 +336,10 @@ async def upload_document(
         "preview": result["preview"],
         "section": result["section"],
         "page_count": result["page_count"],
+        # Workspace ownership + ACL: "workspace" = all members, "private" = uploader + admins.
+        "workspace_id": workspace_id,
+        "uploaded_by": actor.get("id"),
+        "visibility": visibility,
     }
     
     documents_metadata[doc_id] = doc_meta
@@ -343,10 +360,13 @@ async def upload_document(
     }
 
 @router.get("/documents")
-def list_documents(request: Request):
+def list_documents(request: Request, workspace_id: str | None = None):
+    actor = auth.require_actor(request)
+    ws_id, role = auth.resolve_workspace(request.app.state.store, actor, workspace_id)
+    visible = auth.visible_documents(actor, ws_id, role, documents_metadata)
     agents = getattr(request.app.state, "agents", None)
     docs = []
-    for doc_id, meta in documents_metadata.items():
+    for doc_id, meta in visible.items():
         if not meta.get("title"):
             enrich_document_meta(meta)   # fills title/preview/page_count for older uploads
             meta_file = Path(DOCUMENTS_DIR) / doc_id / "meta.json"
@@ -356,19 +376,18 @@ def list_documents(request: Request):
         if agents:
             entry["agent"] = agent_of_document(meta, agents)
         docs.append(entry)
-    return {"total_documents": len(documents_metadata), "documents": docs}
+    return {"total_documents": len(docs), "documents": docs}
 
 @router.get("/documents/{document_id}")
-def get_document(document_id: str):
-    if document_id not in documents_metadata:
-        raise HTTPException(404, "Document not found")
-    return documents_metadata[document_id]
+def get_document(document_id: str, request: Request):
+    actor = auth.require_actor(request)
+    meta, _, _ = auth.document_access(request.app.state.store, actor, document_id, documents_metadata)
+    return meta
 
 @router.get("/documents/{document_id}/text")
-def get_document_text(document_id: str):
-    doc_info = documents_metadata.get(document_id)
-    if not doc_info:
-        raise HTTPException(404, "Document not found")
+def get_document_text(document_id: str, request: Request):
+    actor = auth.require_actor(request)
+    doc_info, _, _ = auth.document_access(request.app.state.store, actor, document_id, documents_metadata)
 
     original_path_value = doc_info.get("original_path")
     if not original_path_value:
@@ -392,12 +411,11 @@ def get_document_text(document_id: str):
         "text": text,
     }
 
-@router.delete("/documents/{document_id}", dependencies=[Depends(security.require_admin_if_configured)])
+@router.delete("/documents/{document_id}")
 def delete_document(document_id: str, request: Request):
-    if document_id not in documents_metadata:
-        raise HTTPException(404, "Document not found")
-
-    doc_info = documents_metadata[document_id]
+    actor = auth.require_actor(request)
+    doc_info, _, _ = auth.document_access(request.app.state.store, actor, document_id,
+                                          documents_metadata, admin=True)
     folder = Path(doc_info["original_path"]).parent
 
     if folder.exists():
