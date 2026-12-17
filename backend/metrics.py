@@ -38,6 +38,8 @@ INGEST_JOBS = Counter(
     "rag_ingest_jobs_total", "Ingestion job outcomes", ["status"], registry=REGISTRY)
 CONNECTOR_SYNCS = Counter(
     "rag_connector_syncs_total", "Connector sync outcomes", ["status"], registry=REGISTRY)
+TOOL_CALLS = Counter(
+    "rag_tool_calls_total", "Deterministic tool calls", ["tool"], registry=REGISTRY)
 
 # Collapse dynamic ids (32+ hex chars / UUIDs) so path labels stay low-cardinality.
 _ID_RE = re.compile(r"/(?:[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}|[0-9a-fA-F]{16,})(?=/|$)")
@@ -55,4 +57,4 @@ def render() -> bytes:
 
 __all__ = ["REGISTRY", "CONTENT_TYPE_LATEST", "render", "route_label", "HTTP_REQUESTS",
            "HTTP_LATENCY", "CHAT_REQUESTS", "CHAT_LATENCY", "LLM_TOKENS", "LLM_COST",
-           "CACHE_EVENTS", "WEB_SEARCH", "INGEST_JOBS", "CONNECTOR_SYNCS"]
+           "CACHE_EVENTS", "WEB_SEARCH", "INGEST_JOBS", "CONNECTOR_SYNCS", "TOOL_CALLS"]

@@ -19,6 +19,10 @@ def no_web_search_by_default(monkeypatch):
     on and patch backend.web_search.search themselves. Autouse so tests that
     boot the app without the `client` fixture are covered too."""
     monkeypatch.setenv("WEB_SEARCH_ENABLED", "false")
+    # No real network calls from web-search page fetching or deterministic tools
+    # unless a test enables them and mocks the fetchers.
+    monkeypatch.setenv("WEB_FETCH_PAGES", "false")
+    monkeypatch.setenv("TOOLS_ENABLED", "false")
     # Connector syncs in tests are triggered explicitly (sync endpoint or
     # run_due_once), never by a timer firing mid-test.
     monkeypatch.setenv("CONNECTOR_POLL_SECONDS", "3600")

@@ -798,13 +798,14 @@ function addChatMessage(text, sender, mode = 'general', responseTime = null, sou
         updateChatModeIndicator(mode);
         const icon = document.createElement('span');
         icon.className = `mode-indicator mode-${mode === 'rag' || mode === 'library' ? 'doc' : 'gen'}`;
-        icon.textContent = { rag: '📄', library: '📚', web: '🌐' }[mode] || '💬';
+        icon.textContent = { rag: '📄', library: '📚', web: '🌐', tool: '🧮' }[mode] || '💬';
         // The groundedness disclaimer lives here, not in the answer text:
         // a tooltip on a small icon instead of a sentence in every message.
         icon.title = {
             rag: 'Answered from your documents',
             library: 'From your document library',
             web: 'Answered from web search results — not from your documents',
+            tool: 'Computed deterministically by a built-in tool (calculator / weather data)',
         }[mode] || 'General knowledge — not from your documents';
         contentDiv.appendChild(icon);
     }
@@ -886,11 +887,13 @@ function buildSources(sources, cached) {
 function updateChatModeIndicator(mode) {
     const el = document.getElementById('chatModeIndicator');
     if (!el) return;
-    const labels = { rag: '📄 Document Mode', library: '📚 Library', web: '🌐 Web Mode', general: '💬 General Mode' };
+    const labels = { rag: '📄 Document Mode', library: '📚 Library', web: '🌐 Web Mode',
+                     tool: '🧮 Tool Mode', general: '💬 General Mode' };
     const tips = {
         rag: 'The last answer used excerpts from your documents',
         library: 'The last answer came from your document library',
         web: 'The last answer used live web search results, not your documents',
+        tool: 'The last answer was computed by a built-in tool (calculator / weather data), not your documents',
         general: 'The last answer came from general knowledge, not your documents',
     };
     el.className = `mode-indicator ${mode === 'rag' || mode === 'library' ? 'mode-doc' : 'mode-gen'}`;
