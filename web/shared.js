@@ -63,9 +63,10 @@ async function loadShared() {
             if (m.role !== 'user') {
                 const icon = document.createElement('span');
                 icon.className = `mode-indicator mode-${m.mode === 'rag' || m.mode === 'library' ? 'doc' : 'gen'}`;
-                icon.textContent = { rag: '📄', library: '📚', web: '🌐' }[m.mode] || '💬';
+                icon.textContent = { rag: '📄', library: '📚', web: '🌐', tool: '🧮' }[m.mode] || '💬';
                 icon.title = { rag: 'Answered from documents', library: 'From the document library',
-                               web: 'Answered from web search results' }[m.mode]
+                               web: 'Answered from web search results',
+                               tool: 'Computed by a built-in tool (calculator / weather data)' }[m.mode]
                     || 'General knowledge — not from the documents';
                 content.appendChild(icon);
             }

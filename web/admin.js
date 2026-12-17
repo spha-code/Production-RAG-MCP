@@ -157,7 +157,7 @@ const SPAN_KIND = {
     retrieve: 'retrieval', vector_search: 'retrieval', keyword_search: 'retrieval',
     rrf_merge: 'retrieval', rerank: 'retrieval',
     build_prompt: 'llm', llm: 'llm', library_answer: 'llm', overview_answer: 'llm',
-    rewrite_query: 'llm', web_search: 'retrieval',
+    rewrite_query: 'llm', web_search: 'retrieval', tool_calculator: 'route', tool_weather: 'route',
     cache_lookup: 'cache', cache_save: 'cache',
 };
 const KIND_LABEL = { route: 'Routing', retrieval: 'Retrieval', llm: 'Generation', cache: 'Cache', setup: 'Setup' };

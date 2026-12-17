@@ -21,7 +21,7 @@ from backend.gemini_llm import (ask_llm, build_prompt, is_fallback_answer, is_ll
 import queue
 import threading
 from fastapi.responses import Response, StreamingResponse
-from backend import audit, auth, metrics, privacy, reranker, semantic_cache, usage, web_search
+from backend import audit, auth, metrics, privacy, reranker, semantic_cache, tools, usage, web_search
 from backend.agents import GENERAL, documents_of, load_agents, route
 from backend.connectors import ConnectorManager
 from backend.ingestion import IngestionWorker
@@ -864,6 +864,31 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace,
     chunks = [h["chunk"] for h in hits]
     mode = retrieval_mode(query, chunks)
 
+    # Deterministic tools: safe arithmetic is answered without retrieval/LLM
+    # (a pure math expression is never a document question); live weather
+    # (Open-Meteo) is used only when no document excerpt answers the question.
+    if tools.enabled():
+        calc = tools.try_calculate(query)
+        if calc:
+            with trace.span("tool_calculator", input={"question": query}) as s:
+                s.output = calc
+            metrics.TOOL_CALLS.labels("calculator").inc()
+            return ChatResponse(answer=calc["answer"], mode="tool", agent=agent_id,
+                                rewritten_query=rewritten)
+    if mode == "general" and tools.enabled():
+        if tools.is_weather_question(query):
+            with trace.span("tool_weather", input={"question": query,
+                                                   "location": tools.extract_location(query)}) as s:
+                weather = tools.weather_answer(query)
+                s.output = {"ok": bool(weather), "answer": (weather or {}).get("answer", "")[:400]}
+            if weather:
+                metrics.TOOL_CALLS.labels("weather").inc()
+                answer = weather["answer"]
+                sources = [Source(n=1, doc_id="tool", file=weather.get("source_title") or "Open-Meteo",
+                                  url=weather.get("url") or "", chunk=answer[:300])]
+                return ChatResponse(answer=answer, mode="tool", sources=sources, agent=agent_id,
+                                    rewritten_query=rewritten)
+
     # No relevant document excerpt: look the question up on the web and feed the
     # snippets to the LLM as numbered context. Provider-agnostic — the same
     # context goes to Gemini, the local model, or any future provider. The
@@ -871,11 +896,15 @@ def answer_question(req: ChatRequest, session_id: str, trace: Trace,
     # replayed and the web answer itself is never cached (results go stale).
     web_results = []
     if mode == "general" and web_search_enabled() and web_search.should_search(query):
-        with trace.span("web_search", input={"query": web_query, "engine": "duckduckgo",
-                                             "k": web_search.MAX_RESULTS}) as s:
+        with trace.span("web_search", input={"query": web_query, "k": web_search.MAX_RESULTS}) as s:
             web_results = web_search.search(web_query)
+            detail = getattr(web_search, "last_search", None) or {}
             s.output = {"count": len(web_results),
-                        "results": [{"title": r["title"], "url": r["url"], "snippet": r["snippet"][:200]}
+                        "provider": detail.get("provider"),
+                        "freshness": detail.get("freshness"),
+                        "errors": list(detail.get("errors") or [])[:3],
+                        "results": [{"title": r["title"], "url": r["url"], "snippet": r["snippet"][:200],
+                                     "fetched": bool(r.get("fetched"))}
                                     for r in web_results]}
         metrics.WEB_SEARCH.labels("results" if web_results else "empty").inc()
         if web_results:
