@@ -13,14 +13,12 @@ threads inside the backend process extract, chunk, embed and index documents.
   different file with identical text.
 """
 import os
-import shutil
 import threading
 import time
 import traceback
 import uuid
-from pathlib import Path
 
-from backend import metrics
+from backend import metrics, storage
 
 
 class DuplicateDocument(Exception):
@@ -112,8 +110,8 @@ class IngestionWorker:
 
         store = self.app.state.store
         job_id, doc_id = job["id"], job["document_id"]
-        original_path = Path(job["original_path"])
-        folder = original_path.parent
+        original_ref = job["original_path"]
+        docstore = storage.get_storage()
         options = job.get("options") or {}
         started = time.time()
 
@@ -121,6 +119,9 @@ class IngestionWorker:
             if self._is_cancelled(store, job_id):
                 raise up.IngestCancelled()
             store.update_ingest_job(job_id, stage="extracting", progress=5)
+            # Local backend: the file itself. S3: download from the bucket on
+            # first use (or after a restart) into the local documents/ cache.
+            original_path = docstore.materialize(original_ref)
             result = up.process_document(str(original_path), job["filename"], job["file_type"],
                                          chunk_size=int(job.get("chunk_size") or 1000),
                                          chunk_overlap=int(job.get("chunk_overlap") or 200))
@@ -144,7 +145,7 @@ class IngestionWorker:
                 "file_type": job["file_type"],
                 "file_size": options.get("file_size"),
                 "upload_time": options.get("upload_time"),
-                "original_path": str(original_path),
+                "original_path": original_ref,
                 "total_chunks": result["total_chunks"],
                 "text_hash": result["text_hash"],
                 "content_hash": job.get("content_hash"),
@@ -175,7 +176,7 @@ class IngestionWorker:
             if self._is_cancelled(store, job_id):
                 raise up.IngestCancelled()
 
-            (folder / "meta.json").write_text(json_dumps(doc_meta))
+            docstore.write_text(f"{doc_id}/meta.json", json_dumps(doc_meta))
             up.documents_metadata[doc_id] = doc_meta
             store.update_ingest_job(
                 job_id, status="ready", stage="ready", progress=100, error=None,
@@ -186,14 +187,14 @@ class IngestionWorker:
 
         except up.IngestCancelled:
             self._cleanup_document(doc_id)
-            shutil.rmtree(folder, ignore_errors=True)
+            docstore.delete_prefix(doc_id)
             store.update_ingest_job(job_id, status="cancelled", stage="cancelled",
                                     finished_at=time.time(), error=None, result={"cancelled": True})
             metrics.INGEST_JOBS.labels("cancelled").inc()
 
         except DuplicateDocument as dup:
             details = dup.args[0] if dup.args else {}
-            shutil.rmtree(folder, ignore_errors=True)
+            docstore.delete_prefix(doc_id)
             store.update_ingest_job(
                 job_id, status="failed", stage="failed", finished_at=time.time(),
                 error=f"Already uploaded as '{details.get('filename')}'",

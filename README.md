@@ -30,6 +30,7 @@ FastAPI backend, ChromaDB vector store, local Sentence-Transformers embeddings, 
 - **Chat UX (Phase 1 · PR 4)**: server-loaded conversation history and message actions. `GET /sessions` lists the signed-in user's conversations in the current workspace; the chat page restores the current conversation after a reload and has a **History** sidebar (open a conversation, delete one, New chat). `PATCH /sessions/{id}` renames, `DELETE /sessions/{id}` deletes your own conversation (audit `session.delete`). **Stop** aborts the stream and the backend stops generating at the next token, saving the partial answer with a `_(generation stopped)_` note (`stopped: true` in the response/trace; stopped answers are never cached). **Regenerate** and **Edit** (newest exchange only) send `regenerate: true`, which removes the last user+assistant exchange and answers again/modified prompt fresh (bypasses the cache). **Share** creates/returns a read-only link (`POST /sessions/{id}/share` → `/shared.html?t=<token>`); `GET /shared/{token}` is public, rate-limited, `no-store`, returns only title + messages/answers/sources (no ids or traces); `DELETE /sessions/{id}/share` revokes it. Citation superscripts and source chips open a preview modal with the excerpt/metadata and a "View in document" full-text viewer (or an "Open page" link for web results). Cache-busters `script.js?v=6`, `style.css?v=5`.
 - **Web search 2.0 & deterministic tools (Phase 1 · PR 5)**: `backend/web_search.py` now supports keyed search providers first — **Tavily** (`TAVILY_API_KEY`) and **Brave Search** (`BRAVE_SEARCH_API_KEY`) — with `ddgs` (DuckDuckGo, no key, engine-mix → Bing → Yahoo) as fallback; `WEB_SEARCH_PROVIDER=auto|tavily|brave|ddgs` forces a choice. Time-sensitive questions ("today/now/current", "latest/news/this week", "this month", "this year") get a freshness filter (`day/week/month/year`) across all providers. With `WEB_FETCH_PAGES=true` (default; `WEB_FETCH_PAGES_MAX` default 2) the top result pages are fetched concurrently through the SSRF-guarded fetcher (`backend/connectors.py`) and their readable text replaces the search snippets, so weather/news/prices answers are grounded in real page content; fetch failures keep the original snippet. The trace's `web_search` span records provider, freshness, errors and per-result `fetched`. **Deterministic tools** (`backend/tools.py`, `TOOLS_ENABLED=false` disables): a safe AST-based **calculator** (arithmetic, `sqrt/log/sin/...`, `%`, `**`, "15% of 80" — never `eval`) answers pure math questions in any mode, and a **weather tool** (Open-Meteo geocoding + forecast, no API key) answers "weather in &lt;place&gt;" questions in general mode with current conditions plus today/tomorrow forecast and an Open-Meteo source link; both answer without an LLM call in the new `tool` mode (🧮 Tool Mode in the chat UI, `tool_calculator`/`tool_weather` trace spans, `rag_tool_calls_total{tool}` metric) and fall back to the normal web-search/LLM pipeline when disabled or on lookup failure.
 - **Data platform: PostgreSQL + Redis (Phase 1 · PR 7)**: the metadata store (sessions, messages, traces, spans, users, workspaces, usage, audit, ingestion jobs, connectors, rate events) now runs on **PostgreSQL** when `DATABASE_URL=postgresql://...` is set, and stays on SQLite otherwise. `backend/pg_store.py` is a compatibility layer that keeps the single set of Store queries working on both dialects (placeholders, upserts, `ILIKE`, UTC date bucketing, unique-violation translation), so no feature is SQLite-only; the schema is created automatically on startup. **Rate limiting** uses Redis (`REDIS_URL=redis://...`, atomic one-minute fixed-window counters shared by every backend replica) and falls back to the database limiter if Redis is unreachable at startup; a Redis outage never turns limits off. New compose services under the **`platform`** profile provide `pgvector/pgvector:pg16` (the extension is available for the upcoming vector-store adapter) and `redis:7-alpine`, both bound to localhost only. Tests: `tests/test_postgres_store.py` runs the full Store API and a real FastAPI upload/chat/admin flow against PostgreSQL (auto-skipped unless `TEST_POSTGRES_URL` is set or embedded `pgserver` is available; CI runs it against a Postgres service); `tests/test_rate_limit_redis.py` covers the Redis limiter and fallback with `fakeredis`.
+- **Object storage: S3/MinIO (Phase 1 · PR 8)**: every uploaded original, connector HTML snapshot and document `meta.json` now goes through `backend/storage.py`. `STORAGE_BACKEND=local` (default) keeps plain files in `documents/` exactly as before; `STORAGE_BACKEND=s3` stores them in an S3-compatible bucket (AWS S3 or MinIO) under `S3_PREFIX` (default `documents/`) and treats `documents/` as a disposable local cache for text extraction. Settings: `S3_BUCKET`, `S3_ENDPOINT_URL` (e.g. `http://minio:9000`; empty = AWS S3), `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` (or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`), `S3_REGION` (default `us-east-1`), `S3_PREFIX`, `S3_AUTO_CREATE_BUCKET` (default true: creates the bucket on startup if missing). The bucket is the source of truth: startup lists the bucket to rebuild the library and vector index (a deleted local cache or lost index is restored from S3), retries and text previews re-read from S3, and deleting a document, cancelling/duplicating an ingest job or removing a connector deletes its objects from the bucket. Startup fails fast with a clear message if S3 is unreachable; credentials are never logged. The MinIO service is part of the `platform` compose profile (S3 API on 127.0.0.1:9000, console on 127.0.0.1:9001). Tests use an in-process fake S3 (`moto`), so no MinIO/Docker is needed to run them.
 - **Streaming**: `/chat/stream` sends the answer word by word (Gemini `streamGenerateContent`, or `stream: true` on llama-server); the trace is the same as for `/chat`.
 - **Second LLM**: `LLM_PROVIDER=local` answers with any OpenAI-compatible server, by default Qwen4 on llama-server at `LOCAL_LLM_URL` (Docker reaches the host via `host.docker.internal:8081`).
 
@@ -111,10 +112,10 @@ docker cp rag-backend:/app/documents ./docker-backup/
 docker cp rag-backend:/app/chroma ./docker-backup/
 ```
 
-**Optional data platform (PostgreSQL + Redis)** - the Docker services are optional and stay off by default:
+**Optional data platform (PostgreSQL + Redis + MinIO/S3)** - the Docker services are optional and stay off by default:
 
 ```bash
-docker compose --profile platform up -d          # postgres (pgvector) on 127.0.0.1:5432, redis on 127.0.0.1:6379
+docker compose --profile platform up -d          # postgres (pgvector) :5432, redis :6379, minio :9000 (console :9001)
 ```
 
 Then point the backend at them in `.env` and restart it:
@@ -122,9 +123,18 @@ Then point the backend at them in `.env` and restart it:
 ```dotenv
 DATABASE_URL=postgresql://rag:rag@postgres:5432/rag
 REDIS_URL=redis://redis:6379/0
+
+# Optional: store document originals in MinIO/S3 instead of the documents/ volume
+STORAGE_BACKEND=s3
+S3_ENDPOINT_URL=http://minio:9000
+S3_BUCKET=rag-documents
+S3_ACCESS_KEY_ID=minioadmin
+S3_SECRET_ACCESS_KEY=minioadmin
+S3_REGION=us-east-1
+S3_PREFIX=documents
 ```
 
-With `DATABASE_URL` empty the backend keeps using the SQLite file in `data/`; with `REDIS_URL` empty it keeps the database rate limiter. For host runs (`uv run uvicorn ...`) use `localhost` instead of `postgres`/`redis` in those URLs. Change the default `POSTGRES_PASSWORD` for anything other than local development. `docker compose --profile platform down` stops them; their data lives in the `rag-postgres` and `rag-redis` volumes (`down -v` deletes them).
+Every setting is optional: with `DATABASE_URL` empty the backend keeps the SQLite file in `data/`, with `REDIS_URL` empty it keeps the database rate limiter, and with `STORAGE_BACKEND=local` (the default) uploads stay in `documents/`. For host runs (`uv run uvicorn ...`) use `localhost` instead of `postgres`/`redis`/`minio` in those URLs. The default `rag`/`minioadmin` credentials are for local development only - change them for anything reachable by others. `docker compose --profile platform down` stops the services; their data lives in the `rag-postgres`, `rag-redis` and `rag-minio` volumes (`down -v` deletes them). MinIO console: http://127.0.0.1:9001.
 
 ## API
 
@@ -191,6 +201,7 @@ backend/
   agents.py           Specialist agents and the router
   store.py            Metadata store: sessions, messages, traces, spans, users, jobs, usage (SQLite or PostgreSQL)
   pg_store.py         PostgreSQL compatibility layer for store.py (DATABASE_URL)
+  storage.py          Document object storage: local documents/ or S3/MinIO originals + meta.json
   ingestion.py        Background ingestion worker (DB job queue, batching, retry, cancel)
   connectors.py       URL crawl connectors + scheduler (sync into the ingestion pipeline)
   metrics.py          Prometheus registry/counters/histograms exposed at /metrics
@@ -203,7 +214,7 @@ backend/
   instance_lock.py    OS file lock: one app instance per data folder
   tracing.py          Trace/span recorder
 mcp_server.py         MCP adapter: search tool + document resource
-documents/            Uploaded originals (source of truth)
+documents/            Uploaded originals (local backend = source of truth; S3 backend = local cache)
 chroma/               Vector DB, generated, git-ignored
 web/                  Chat UI, read-only shared conversation (shared.html), admin page (HTML/JS/CSS)
 deploy/               nginx configs (local and Docker)
@@ -220,7 +231,7 @@ test_docs/            Sample files to upload
 uv run pytest
 ```
 
-Each test runs the real app in a temporary folder, so your `chroma/` and `documents/` are never touched. Gemini is mocked, so no API key or network is needed. The PostgreSQL store tests (`tests/test_postgres_store.py`) are skipped unless `TEST_POSTGRES_URL` points at a scratch database (CI provides one) or the optional `pgserver` package (Python 3.12) is installed; the Redis rate-limiter tests use `fakeredis` and always run.
+Each test runs the real app in a temporary folder, so your `chroma/` and `documents/` are never touched. Gemini is mocked, so no API key or network is needed. The PostgreSQL store tests (`tests/test_postgres_store.py`) are skipped unless `TEST_POSTGRES_URL` points at a scratch database (CI provides one) or the optional `pgserver` package (Python 3.12) is installed; the Redis rate-limiter tests use `fakeredis` and always run. The S3 object-storage tests (`tests/test_storage_s3.py`) use an in-process fake S3 (`moto`) and always run too.
 
 **End-to-end (Playwright)** — drives the real web UI in headless Chromium against the dev server on a fresh temporary data folder; no LLM key needed (uses library answers, the calculator tool, upload/ingestion, admin pages, metrics and share links):
 

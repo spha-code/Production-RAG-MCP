@@ -21,7 +21,7 @@ from backend.gemini_llm import (ask_llm, build_prompt, is_fallback_answer, is_ll
 import queue
 import threading
 from fastapi.responses import Response, StreamingResponse
-from backend import audit, auth, metrics, privacy, reranker, semantic_cache, tools, usage, web_search
+from backend import audit, auth, metrics, privacy, reranker, semantic_cache, storage, tools, usage, web_search
 from backend.agents import GENERAL, documents_of, load_agents, route
 from backend.connectors import ConnectorManager
 from backend.ingestion import IngestionWorker
@@ -376,7 +376,16 @@ async def lifespan(app: FastAPI):
     app.state.instance_lock = InstanceLock(lock_path).acquire()
 
     app.state.start_time = time.time()
-    
+
+    # Document storage: local documents/ by default, or S3/MinIO when
+    # STORAGE_BACKEND=s3. Fail fast (before loading models) if it is unreachable.
+    try:
+        app.state.storage = storage.get_storage()
+    except storage.StorageError as exc:
+        app.state.instance_lock.release()
+        raise RuntimeError(f"Document storage is not available: {exc}") from exc
+    print(f"Document storage: {app.state.storage.describe()}")
+
     # 1. Load SentenceTransformer
     app.state.encoder = SentenceTransformer("all-MiniLM-L6-v2")
     print("✅ SentenceTransformer loaded")
@@ -446,122 +455,119 @@ async def lifespan(app: FastAPI):
     # 5. Re-index logic: only rewrite documents whose content actually changed.
     #    New or unchanged documents must not throw away cached answers; only an
     #    edited or deleted document can make an existing answer stale.
-    docs_path = pathlib.Path("documents")
+    docstore = app.state.storage
     changed_ids = set()  # edited or deleted documents: their answers are stale
     added_count = 0      # brand-new document; its chunks are added, answers stay valid
-    if docs_path.exists():
-        for doc_folder in docs_path.glob("*"):
-            if not doc_folder.is_dir(): continue
-            if doc_folder.name in pending_ingest_docs: continue
-            try:
-                original_file = None
-                for ext in (".txt", ".md", ".pdf", ".docx", ".csv"):
-                    candidate = doc_folder / f"original{ext}"
-                    if candidate.exists():
-                        original_file = candidate
-                        break
-                if not original_file: continue
-
-                file_type = original_file.suffix[1:]
-                meta_file = doc_folder / "meta.json"
-                meta = json.loads(meta_file.read_text()) if meta_file.exists() else {
-                    "document_id": doc_folder.name,
-                    "filename": original_file.name,
-                    "file_type": file_type,
-                    "original_path": str(original_file),
-                }
-                # Documents from older versions belong to the default workspace
-                # and are visible to its members.
-                meta_changed = False
-                for key, default in (("workspace_id", "default"), ("visibility", "workspace"),
-                                     ("uploaded_by", None)):
-                    if key not in meta:
-                        meta[key] = default
-                        meta_changed = True
-                if "content_hash" not in meta:
-                    meta["content_hash"] = hashlib.sha256(original_file.read_bytes()).hexdigest()
-                    meta_changed = True
-                # The stored file is "original.pdf"; chunks must carry the real name.
-                filename = meta.get("filename") or original_file.name
-                result = process_document_sync(
-                    str(original_file), filename, file_type,
-                    chunk_size=1000, chunk_overlap=200
-                )
-                if not result or not result["chunks"]: continue
-
-                # Same text as last time and its chunks are still indexed?
-                # Then leave the document (and the answer cache) alone.
-                stored = app.state.collection.get(where={"doc_id": doc_folder.name}, limit=1)
-                same_text = meta.get("text_hash") == result["text_hash"]
-                same_chunker = meta.get("chunker_version") == CHUNKER_VERSION
-                if same_text and same_chunker and stored["ids"]:
-                    if meta_changed and meta_file.exists():
-                        meta_file.write_text(json.dumps(meta, indent=2))
-                    documents_metadata[doc_folder.name] = meta
-                    continue
-
-                # If we had a hash and it no longer matches, the content changed.
-                # No hash and no chunks means this is simply a new document.
-                content_changed = bool(meta.get("text_hash")) and not same_text
-
-                # Content changed (or the index was lost): replace its chunks.
-                if stored["ids"]:
-                    app.state.collection.delete(where={"doc_id": doc_folder.name})
-                ids = [f"{doc_folder.name}_{i}" for i in range(len(result["chunks"]))]
-                embs = app.state.encoder.encode(result["chunks"]).tolist()
-                app.state.collection.add(
-                    documents=result["chunks"],
-                    embeddings=embs,
-                    ids=ids,
-                    metadatas=[{"doc_id": doc_folder.name, "file": filename, **cm, "chunk_idx": i}
-                               for i, cm in enumerate(result["chunk_metas"])]
-                )
-                meta["text_hash"] = result["text_hash"]
-                meta["chunker_version"] = CHUNKER_VERSION
-                meta["total_chunks"] = len(result["chunks"])
-                meta["title"] = result["title"]
-                meta["preview"] = result["preview"]
-                meta["section"] = result["section"]
-                meta["page_count"] = result["page_count"]
-                meta["workspace_id"] = meta.get("workspace_id") or "default"
-                meta["visibility"] = meta.get("visibility") or "workspace"
-                meta["uploaded_by"] = meta.get("uploaded_by")
-                meta["content_hash"] = meta.get("content_hash") or hashlib.sha256(
-                    original_file.read_bytes()).hexdigest()
-                meta_file.write_text(json.dumps(meta, indent=2))
-                documents_metadata[doc_folder.name] = meta
-                if content_changed:
-                    changed_ids.add(doc_folder.name)
-                else:
-                    added_count += 1
-            except Exception as e:
-                print(f"⚠️ Failed to re-index {doc_folder.name}: {e}")
-
-        # Documents deleted outside the app: drop their leftover chunks.
+    for doc_id in docstore.list_documents():
+        if doc_id in pending_ingest_docs: continue
         try:
-            stored_docs = app.state.collection.get(
-                where={"doc_id": {"$ne": "seed"}}, include=["metadatas"]
-            )
-            indexed_ids = {
-                m.get("doc_id") for m in stored_docs["metadatas"] if m and m.get("doc_id")
-            }
-        except Exception:
-            indexed_ids = set()
-        on_disk = {p.name for p in docs_path.glob("*") if p.is_dir()}
-        for orphan in indexed_ids - on_disk:
-            try:
-                app.state.collection.delete(where={"doc_id": orphan})
-                changed_ids.add(orphan)
-                print(f"🗑️ Removed chunks for deleted document {orphan}")
-            except Exception as e:
-                print(f"⚠️ Failed to remove chunks for {orphan}: {e}")
+            files = docstore.list_files(doc_id)
+            original_name = next((f"original{ext}" for ext in storage.SUPPORTED_EXTENSIONS
+                                  if f"original{ext}" in files), None)
+            if not original_name: continue
 
-        if changed_ids:
-            print(f"🔄 {len(changed_ids)} document change(s) detected: forgetting their answers")
-        elif added_count:
-            print(f"➕ {added_count} new document(s) indexed: keeping cached answers")
-        else:
-            print("✅ Documents unchanged")
+            file_type = pathlib.Path(original_name).suffix[1:]
+            # Local backend: the file itself. S3: download into the documents/ cache.
+            original_file = docstore.materialize(f"{doc_id}/{original_name}")
+            meta_text = docstore.read_text(f"{doc_id}/meta.json")
+            meta = json.loads(meta_text) if meta_text is not None else {
+                "document_id": doc_id,
+                "filename": original_name,
+                "file_type": file_type,
+                "original_path": str(original_file),
+            }
+            # Documents from older versions belong to the default workspace
+            # and are visible to its members.
+            meta_changed = False
+            for key, default in (("workspace_id", "default"), ("visibility", "workspace"),
+                                 ("uploaded_by", None)):
+                if key not in meta:
+                    meta[key] = default
+                    meta_changed = True
+            if "content_hash" not in meta:
+                meta["content_hash"] = hashlib.sha256(original_file.read_bytes()).hexdigest()
+                meta_changed = True
+            # The stored file is "original.pdf"; chunks must carry the real name.
+            filename = meta.get("filename") or original_name
+            result = process_document_sync(
+                str(original_file), filename, file_type,
+                chunk_size=1000, chunk_overlap=200
+            )
+            if not result or not result["chunks"]: continue
+
+            # Same text as last time and its chunks are still indexed?
+            # Then leave the document (and the answer cache) alone.
+            stored = app.state.collection.get(where={"doc_id": doc_id}, limit=1)
+            same_text = meta.get("text_hash") == result["text_hash"]
+            same_chunker = meta.get("chunker_version") == CHUNKER_VERSION
+            if same_text and same_chunker and stored["ids"]:
+                if meta_changed and meta_text is not None:
+                    docstore.write_text(f"{doc_id}/meta.json", json.dumps(meta, indent=2))
+                documents_metadata[doc_id] = meta
+                continue
+
+            # If we had a hash and it no longer matches, the content changed.
+            # No hash and no chunks means this is simply a new document.
+            content_changed = bool(meta.get("text_hash")) and not same_text
+
+            # Content changed (or the index was lost): replace its chunks.
+            if stored["ids"]:
+                app.state.collection.delete(where={"doc_id": doc_id})
+            ids = [f"{doc_id}_{i}" for i in range(len(result["chunks"]))]
+            embs = app.state.encoder.encode(result["chunks"]).tolist()
+            app.state.collection.add(
+                documents=result["chunks"],
+                embeddings=embs,
+                ids=ids,
+                metadatas=[{"doc_id": doc_id, "file": filename, **cm, "chunk_idx": i}
+                           for i, cm in enumerate(result["chunk_metas"])]
+            )
+            meta["text_hash"] = result["text_hash"]
+            meta["chunker_version"] = CHUNKER_VERSION
+            meta["total_chunks"] = len(result["chunks"])
+            meta["title"] = result["title"]
+            meta["preview"] = result["preview"]
+            meta["section"] = result["section"]
+            meta["page_count"] = result["page_count"]
+            meta["workspace_id"] = meta.get("workspace_id") or "default"
+            meta["visibility"] = meta.get("visibility") or "workspace"
+            meta["uploaded_by"] = meta.get("uploaded_by")
+            meta["content_hash"] = meta.get("content_hash") or hashlib.sha256(
+                original_file.read_bytes()).hexdigest()
+            docstore.write_text(f"{doc_id}/meta.json", json.dumps(meta, indent=2))
+            documents_metadata[doc_id] = meta
+            if content_changed:
+                changed_ids.add(doc_id)
+            else:
+                added_count += 1
+        except Exception as e:
+            print(f"⚠️ Failed to re-index {doc_id}: {e}")
+
+    # Documents deleted outside the app (or from the bucket): drop their leftover chunks.
+    try:
+        stored_docs = app.state.collection.get(
+            where={"doc_id": {"$ne": "seed"}}, include=["metadatas"]
+        )
+        indexed_ids = {
+            m.get("doc_id") for m in stored_docs["metadatas"] if m and m.get("doc_id")
+        }
+    except Exception:
+        indexed_ids = set()
+    on_disk = set(docstore.list_documents())
+    for orphan in indexed_ids - on_disk:
+        try:
+            app.state.collection.delete(where={"doc_id": orphan})
+            changed_ids.add(orphan)
+            print(f"🗑️ Removed chunks for deleted document {orphan}")
+        except Exception as e:
+            print(f"⚠️ Failed to remove chunks for {orphan}: {e}")
+
+    if changed_ids:
+        print(f"🔄 {len(changed_ids)} document change(s) detected: forgetting their answers")
+    elif added_count:
+        print(f"➕ {added_count} new document(s) indexed: keeping cached answers")
+    else:
+        print("✅ Documents unchanged")
 
     # 6. Answer cache: only discard answers that used an edited/deleted document.
     app.state.cache = semantic_cache.open_cache(app.state.chroma)

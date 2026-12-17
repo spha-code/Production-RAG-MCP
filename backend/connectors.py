@@ -28,7 +28,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 from lxml import html as lxml_html
 
-from backend import metrics
+from backend import metrics, storage
 
 CONNECTOR_UA = "ProductionRAG-Connector/1.0 (+self-hosted)"
 MAX_PAGE_BYTES = 2 * 1024 * 1024
@@ -268,11 +268,8 @@ def sync_connector(app, connector_id: str, fetcher=None) -> dict | None:
             if had_old:
                 up.remove_document(app, old_doc_id)
             doc_id = str(uuid.uuid4())
-            folder = Path(up.DOCUMENTS_DIR) / doc_id
-            folder.mkdir(parents=True, exist_ok=True)
-            original_path = folder / "original.html"
             raw_html = (page.get("html") or f"<html><body>{text}</body></html>").encode("utf-8", errors="replace")
-            original_path.write_bytes(raw_html)
+            original_path = storage.get_storage().write_bytes(f"{doc_id}/original.html", raw_html)
             filename = _page_filename(page, url)
             job = app.state.ingest.submit(
                 store, document_id=doc_id, workspace_id=workspace, user_id=connector.get("user_id"),
