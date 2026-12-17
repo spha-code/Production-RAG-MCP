@@ -20,6 +20,10 @@ services:
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_PREFIX: ${S3_PREFIX:-documents}
       S3_AUTO_CREATE_BUCKET: ${S3_AUTO_CREATE_BUCKET:-true}
+      # Vector store: chroma (default, ./chroma volume) or pgvector (uses the platform postgres)
+      VECTOR_BACKEND: ${VECTOR_BACKEND:-chroma}
+      VECTOR_DATABASE_URL: ${VECTOR_DATABASE_URL:-}
+      PGVECTOR_DIM: ${PGVECTOR_DIM:-384}
       # A/B evaluation: RERANK_ENABLED=false docker compose up -d
       RERANK_ENABLED: ${RERANK_ENABLED:-true}
       HYBRID_ENABLED: ${HYBRID_ENABLED:-true}
